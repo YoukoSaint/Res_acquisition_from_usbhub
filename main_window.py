@@ -14,7 +14,10 @@ from PyQt5.QtWidgets import (
 from color_scheme import ColorScheme, get_stylesheet
 from color_panel import ColorPanel
 from plot_widgets import ResistancePlot
-from protocol_Reshub import AcquisitionLoop, DEVICE_PROFILES, Sample, SerialResHub
+from protocol_Reshub import (
+    AcquisitionLoop, DEVICE_PROFILES, Sample, SerialResHub,
+    StreamingAcquisitionLoop,
+)
 from settings_manager import load_settings, save_settings
 
 
@@ -24,6 +27,7 @@ audit_log = logging.getLogger("audit.user")
 
 class Bridge(QObject):
     sample = pyqtSignal(object)
+    batch = pyqtSignal(object)
     error = pyqtSignal(object)
 
 
@@ -45,6 +49,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.bridge = Bridge()
         self.bridge.sample.connect(self._on_sample)
+        self.bridge.batch.connect(self._on_batch)
         self.bridge.error.connect(self._on_error)
         self._latest = [float("nan")] * 4
         self._palette_visible = True
@@ -111,26 +116,27 @@ class MainWindow(QMainWindow):
         self.channel_checks = [QCheckBox(f"CH{i}") for i in range(4)]
         channel_row = QGridLayout()
         for i, checkbox in enumerate(self.channel_checks): channel_row.addWidget(checkbox, i // 2, i % 2)
-        self.apply_btn = QPushButton("Apply to device")
+        self.apply_btn = QPushButton("Save settings")
         self.start_btn = QPushButton("Start"); self.start_btn.setObjectName("primary")
         self.stop_btn = QPushButton("Stop"); self.stop_btn.setObjectName("danger"); self.stop_btn.setEnabled(False)
         actions = QHBoxLayout(); actions.addWidget(self.start_btn); actions.addWidget(self.stop_btn)
         af.addRow("Sample rate", self.rate); af.addRow("Time window", self.window); af.addRow("Channels", channel_row); af.addRow(self.apply_btn); af.addRow(actions)
         cl.addWidget(acq_box)
-        note = QLabel("Device ceiling: 2 kHz\nUSB achieved rate is measured live.")
-        note.setObjectName("muted"); note.setWordWrap(True)
-        cl.addWidget(note); cl.addStretch()
+        self.device_note = QLabel("Device ceiling and USB achieved rate are shown live.")
+        self.device_note.setObjectName("muted"); self.device_note.setWordWrap(True)
+        cl.addWidget(self.device_note); cl.addStretch()
         content.addWidget(controls)
 
         center = QVBoxLayout()
         metrics = QHBoxLayout()
         self.metric_labels = []
+        self.metric_cards = []
         for i in range(4):
             card = QFrame(objectName="metricCard"); card_layout = QVBoxLayout(card)
             label = QLabel(f"CH{i}  RESISTANCE"); label.setObjectName("muted")
             value = QLabel("— Ω"); value.setObjectName("metric")
             card_layout.addWidget(label); card_layout.addWidget(value)
-            metrics.addWidget(card); self.metric_labels.append(value)
+            metrics.addWidget(card); self.metric_cards.append(card); self.metric_labels.append(value)
         center.addLayout(metrics)
         self.plot = ResistancePlot(4)
         center.addWidget(self.plot, 1)
@@ -152,6 +158,7 @@ class MainWindow(QMainWindow):
         self.refresh_btn.clicked.connect(self.refresh_ports)
         self.connect_btn.clicked.connect(self.toggle_connection)
         self.model.currentTextChanged.connect(self._model_changed)
+        self.rate.editingFinished.connect(self._snap_streaming_rate)
         self.apply_btn.clicked.connect(self.apply_device_settings)
         self.start_btn.clicked.connect(self.start_acquisition)
         self.stop_btn.clicked.connect(self.stop_acquisition)
@@ -186,7 +193,12 @@ class MainWindow(QMainWindow):
     def refresh_ports(self):
         current = self.port.currentData()
         self.port.clear()
-        for device, description in SerialResHub.available_ports():
+        ports = SerialResHub.available_ports()
+        ports.sort(key=lambda item: (
+            0 if "CH340" in item[1].upper() else 1 if "USB" in item[1].upper() else 2,
+            item[0],
+        ))
+        for device, description in ports:
             self.port.addItem(f"{device} — {description}", device)
         if self.demo and self.port.count() == 0: self.port.addItem("DEMO — simulated device", "DEMO")
         index = self.port.findData(current)
@@ -198,9 +210,27 @@ class MainWindow(QMainWindow):
     def _model_changed(self, model):
         profile = DEVICE_PROFILES[model]
         self.rate.setMaximum(profile.max_sample_rate_hz)
+        self.rate.setDecimals(0 if profile.streaming else 1)
+        self.rate.setSingleStep(1 if profile.streaming else 0.1)
+        if profile.sample_rate_modes:
+            rates = tuple(rate for rate, _ in profile.sample_rate_modes)
+            if self.rate.value() not in rates:
+                self.rate.setValue(min(rates, key=lambda rate: abs(rate - self.rate.value())))
+            choices = ", ".join(f"{rate:g}" for rate in rates)
+            self.device_note.setText(
+                f"{profile.model}: continuous USB streaming, maximum {profile.max_sample_rate_hz:g} Hz.\n"
+                f"Available rates: {choices} Hz."
+            )
+        else:
+            self.device_note.setText(
+                f"{profile.model}: device ceiling {profile.max_sample_rate_hz:g} Hz.\n"
+                "USB request rate is measured live."
+            )
         self.plot.set_channels(profile.channels)
         for index, checkbox in enumerate(self.channel_checks):
             checkbox.setVisible(index < profile.channels); checkbox.setChecked(index < profile.channels)
+        for index, card in enumerate(self.metric_cards):
+            card.setVisible(index < profile.channels)
 
     def _toggle_palette(self):
         self._palette_visible = not self._palette_visible
@@ -208,6 +238,13 @@ class MainWindow(QMainWindow):
         self.palette_toggle.setText("▶" if self._palette_visible else "◀")
         self.palette_toggle.setToolTip("Hide color palette" if self._palette_visible else "Show color palette")
         self._save_settings()
+
+    def _snap_streaming_rate(self):
+        profile = self._profile()
+        if not profile.sample_rate_modes:
+            return
+        rates = tuple(rate for rate, _ in profile.sample_rate_modes)
+        self.rate.setValue(min(rates, key=lambda rate: abs(rate - self.rate.value())))
 
     def _color_changed(self, role, value):
         if ColorScheme.set_color(role, value):
@@ -231,49 +268,127 @@ class MainWindow(QMainWindow):
         if not port: QMessageBox.warning(self, "No device", "No USB serial port was found."); return
         try:
             self.device = SerialResHub(port, int(self.baud.currentText())); self.device.open()
+            detected = self.device.identify()
+            if detected in DEVICE_PROFILES:
+                self.model.setCurrentText(detected)
+                self.device.validate_configuration(DEVICE_PROFILES[detected])
+            else:
+                log.warning("Connected device model is not in the local profile list: %s", detected)
             self.connect_btn.setText("Disconnect"); self.connection_badge.setText("●  CONNECTED")
+            self.status_label.setText(f"Connected: {detected} on {port}")
             audit_log.info("USER_ACTION | user=local-ui | action=connect | resource=%s | result=SUCCESS", port)
-        except Exception as exc: self._on_error(exc)
+        except Exception as exc:
+            if self.device:
+                self.device.close()
+            self.device = None
+            self.connect_btn.setText("Connect")
+            self.connection_badge.setText("●  DISCONNECTED")
+            self._on_error(exc)
 
     def apply_device_settings(self):
         self._save_settings()
-        if self.demo: log.info("Demo settings applied (target=%.1f Hz)", self.rate.value()); return
-        if not self.device or not self.device.is_open: QMessageBox.information(self, "Not connected", "Connect a device first."); return
-        try:
-            old = self.settings.get("sample_rate_hz")
-            self.device.configure(self._profile(), self.rate.value())
-            audit_log.info("USER_ACTION | user=local-ui | action=config_change | resource=sample_rate | old=%.1fHz new=%.1fHz | result=SUCCESS", old, self.rate.value())
-        except Exception as exc: self._on_error(exc)
+        log.info("Settings saved (target=%.1f Hz); device will be configured on Start", self.rate.value())
+        self.status_label.setText("Settings saved — click Start to apply and acquire")
 
     def start_acquisition(self):
         if self.worker and self.worker.is_alive(): return
         if self.demo: self._start_demo(); return
         if not self.device or not self.device.is_open: QMessageBox.information(self, "Not connected", "Connect a device first."); return
-        active = tuple(index for index, c in enumerate(self.channel_checks) if c.isVisible() and c.isChecked())
+        active = self._active_channels()
         if not active: QMessageBox.warning(self, "No channels", "Enable at least one channel."); return
         try:
-            for index, checkbox in enumerate(self.channel_checks[:self._profile().channels]):
-                self.device.exchange(f"S{index}={int(checkbox.isChecked())}")
-            self.device.configure(self._profile(), self.rate.value())
+            self.device.configure(self._profile(), self.rate.value(), active)
         except Exception as exc: self._on_error(exc); return
-        self.plot.clear(); self.worker = AcquisitionLoop(self.device, self.rate.value(), active, self.bridge.sample.emit, self.bridge.error.emit); self.worker.start()
+        self.plot.clear()
+        for label in self.metric_labels:
+            label.setText("— Ω")
+        profile = self._profile()
+        if profile.streaming:
+            self.worker = StreamingAcquisitionLoop(
+                self.device, profile, self.rate.value(), active,
+                self.bridge.batch.emit, self.bridge.error.emit,
+            )
+        else:
+            self.worker = AcquisitionLoop(
+                self.device, self.rate.value(), active,
+                self.bridge.sample.emit, self.bridge.error.emit,
+            )
+        self.worker.start()
+        self._set_acquisition_controls(False)
         self.start_btn.setEnabled(False); self.stop_btn.setEnabled(True); self.status_label.setText("Acquiring")
 
     def stop_acquisition(self):
         if self.demo: self._demo_timer.stop()
-        if self.worker: self.worker.stop(); self.worker.join(timeout=1.0); self.worker = None
+        if self.worker: self.worker.stop(); self.worker.join(timeout=2.0); self.worker = None
+        self._set_acquisition_controls(True)
         self.start_btn.setEnabled(True); self.stop_btn.setEnabled(False); self.status_label.setText("Stopped")
 
+    def _set_acquisition_controls(self, enabled: bool):
+        for widget in (self.port, self.refresh_btn, self.model, self.baud, self.connect_btn, self.rate, self.apply_btn):
+            widget.setEnabled(enabled)
+        for checkbox in self.channel_checks:
+            checkbox.setEnabled(enabled)
+
     def _on_sample(self, sample: Sample):
-        self.plot.append(sample.monotonic_s, sample.values, self.window.value())
-        for index, value in enumerate(sample.values):
-            self.metric_labels[index].setText(f"{value:,.4g} {sample.units[index] or 'Ω'}")
+        values_ohms = tuple(
+            self._to_ohms(value, sample.units[index] if index < len(sample.units) else "Ω")
+            for index, value in enumerate(sample.values)
+        )
+        self.plot.append(sample.monotonic_s, values_ohms, self.window.value())
+        for index, value in enumerate(values_ohms):
+            self.metric_labels[index].setText(self._format_resistance(value))
         actual = self.worker.actual_hz if self.worker else self.rate.value()
         self.rate_label.setText(f"Target {self.rate.value():.1f} Hz   /   Actual {actual:.1f} Hz")
 
+    def _on_batch(self, samples):
+        if not samples:
+            return
+        self.plot.append_batch(
+            tuple((sample.monotonic_s, sample.values) for sample in samples),
+            self.window.value(),
+        )
+        latest = samples[-1]
+        for index, value in enumerate(latest.values):
+            self.metric_labels[index].setText(self._format_resistance(value))
+        actual = self.worker.actual_hz if self.worker else 0.0
+        count = self.worker.samples if self.worker else 0
+        bad = getattr(self.worker, "bad_frames", 0) if self.worker else 0
+        self.rate_label.setText(
+            f"Target {self.rate.value():.1f} Hz   /   Actual {actual:.1f} Hz   /   "
+            f"Samples {count:,}   /   Bad {bad:,}"
+        )
+
+    def _active_channels(self):
+        return tuple(
+            index for index, checkbox in enumerate(self.channel_checks)
+            if checkbox.isVisible() and checkbox.isChecked()
+        )
+
+    @staticmethod
+    def _format_resistance(value: float) -> str:
+        if value != value:
+            return "— Ω"
+        magnitude = abs(value)
+        if magnitude >= 1_000_000:
+            return f"{value / 1_000_000:,.5g} MΩ"
+        if magnitude >= 1_000:
+            return f"{value / 1_000:,.5g} kΩ"
+        return f"{value:,.5g} Ω"
+
+    @staticmethod
+    def _to_ohms(value: float, unit: str) -> float:
+        normalized = unit.strip().replace("Ω", "Ω")
+        if normalized.startswith("MΩ"):
+            return value * 1_000_000
+        if normalized.startswith("kΩ") or normalized.startswith("KΩ"):
+            return value * 1_000
+        if normalized.startswith("mΩ"):
+            return value / 1_000
+        return value
+
     def _on_error(self, exc):
         log.error("Acquisition operation failed: %s", exc)
-        self.status_label.setText(f"Error: {exc}"); self.stop_acquisition()
+        self.stop_acquisition(); self.status_label.setText(f"Error: {exc}")
 
     def _start_demo(self):
         self.connection_badge.setText("●  DEMO STREAM")

@@ -8,7 +8,7 @@ import tempfile
 
 
 log = logging.getLogger(__name__)
-DEFAULTS = {"model": "ER41T", "baudrate": 115200, "sample_rate_hz": 10.0, "window_seconds": 30.0}
+DEFAULTS = {"model": "ER21C", "baudrate": 115200, "sample_rate_hz": 10.0, "window_seconds": 30.0}
 
 
 def load_settings(path: str | Path = "settings.json") -> dict:

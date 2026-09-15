@@ -10,7 +10,8 @@ from color_scheme import ColorScheme
 
 
 class ResistancePlot(QWidget):
-    MAX_POINTS = 4000
+    # Keeps the default 30-second window complete at 500 Hz with ample margin.
+    MAX_POINTS = 30_000
 
     def __init__(self, channels: int = 4):
         super().__init__()
@@ -45,10 +46,17 @@ class ResistancePlot(QWidget):
             curve.setData([], [])
 
     def append(self, monotonic_s: float, values: tuple[float, ...], window_s: float) -> None:
-        elapsed = monotonic_s - self._origin
-        self._times.append(elapsed)
-        for index, value in enumerate(values):
-            self._values[index].append(value)
+        self.append_batch(((monotonic_s, values),), window_s)
+
+    def append_batch(self, samples, window_s: float) -> None:
+        """Append many samples but redraw each curve only once."""
+        if not samples:
+            return
+        for monotonic_s, values in samples:
+            elapsed = monotonic_s - self._origin
+            self._times.append(elapsed)
+            for index, value in enumerate(values):
+                self._values[index].append(value)
         xs = list(self._times)
         for index in range(self._visible_channels):
             self._curves[index].setData(xs[-len(self._values[index]):], list(self._values[index]))

@@ -42,9 +42,20 @@ class DeviceProfile:
     channels: int
     max_sample_rate_hz: float
     resistance_only: bool = True
+    streaming: bool = False
+    sample_rate_modes: tuple[tuple[float, int], ...] = ()
+    value_scale_to_ohms: float = 1.0
 
 
 DEVICE_PROFILES = {
+    "ER21C": DeviceProfile(
+        "ER21C",
+        channels=2,
+        max_sample_rate_hz=500.0,
+        streaming=True,
+        sample_rate_modes=((2, 8), (5, 9), (10, 10), (20, 11), (50, 12), (100, 13), (200, 14), (500, 15)),
+        value_scale_to_ohms=1_000_000.0,
+    ),
     "ER21T": DeviceProfile("ER21T", channels=2, max_sample_rate_hz=2000.0),
     "ER41T": DeviceProfile("ER41T", channels=4, max_sample_rate_hz=2000.0),
 }
@@ -78,6 +89,15 @@ def sample_period_us(sample_rate_hz: float, profile: DeviceProfile) -> int:
 
 def sample_rate_command(sample_rate_hz: float, profile: DeviceProfile) -> bytes:
     return command(f"P={sample_period_us(sample_rate_hz, profile)}")
+
+
+def streaming_mode(sample_rate_hz: float, profile: DeviceProfile) -> int:
+    """Return the ERxxC storage-mode number for an exact supported rate."""
+    for rate, mode in profile.sample_rate_modes:
+        if abs(sample_rate_hz - rate) < 1e-9:
+            return mode
+    choices = ", ".join(f"{rate:g}" for rate, _ in profile.sample_rate_modes)
+    raise ProtocolValueError(f"{profile.model} sample rate must be one of: {choices} Hz")
 
 
 def channel_state_command(channel: int, enabled: bool, profile: DeviceProfile) -> bytes:
@@ -142,6 +162,7 @@ class SerialResHub:
         self.timeout_s = timeout_s
         self._serial = None
         self._lock = threading.Lock()
+        self.device_info = ""
 
     @staticmethod
     def available_ports() -> list[tuple[str, str]]:
@@ -160,6 +181,43 @@ class SerialResHub:
             "[transport=serial][addr=%s] Connected (baud=%d, latency=%.1f ms)",
             self.port, self.baudrate, (time.perf_counter() - started) * 1000,
         )
+
+    def identify(self) -> str:
+        # `I` is a long, multi-packet response. CH340 can leave >12 ms gaps
+        # between USB packets, so use a wider quiet window than short ACKs.
+        payload = self.exchange("I", quiet_s=0.05)
+        text = payload.decode("gb18030", errors="replace")
+        self.device_info = text
+        match = re.search(r"Device name:\s*([A-Za-z0-9_-]+)", text)
+        if not match:
+            raise ProtocolValueError("device information did not contain a model name")
+        return match.group(1).upper()
+
+    def validate_configuration(self, profile: DeviceProfile) -> None:
+        """Reject erased/invalid resistance calibration before acquisition."""
+        if not profile.streaming or not self.device_info:
+            return
+        invalid = []
+        missing = []
+        for channel in range(profile.channels):
+            match = re.search(
+                rf"CH{channel}\s*->.*?Calib:\s*(-?\d+).*?Shunt:\s*(-?\d+)",
+                self.device_info,
+            )
+            if not match:
+                missing.append(f"CH{channel}")
+            elif int(match.group(1)) <= 0 or int(match.group(2)) <= 0:
+                invalid.append(f"CH{channel}")
+        if missing:
+            raise ProtocolValueError(
+                "incomplete device information for " + ", ".join(missing)
+                + "; reconnect and retry"
+            )
+        if invalid:
+            raise ProtocolValueError(
+                "invalid device calibration for " + ", ".join(invalid)
+                + "; restore calibration before sampling"
+            )
 
     def close(self) -> None:
         if self._serial:
@@ -193,8 +251,49 @@ class SerialResHub:
             raise TimeoutError(f"no response from {self.port} for command {text}")
         return payload
 
-    def configure(self, profile: DeviceProfile, sample_rate_hz: float) -> None:
-        # F=U gives values plus units. P controls TF-card sampling period.
+    def exchange_retry(self, text: str, attempts: int = 2) -> bytes:
+        """Exchange a configuration command, tolerating one firmware timing miss."""
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                return self.exchange(text)
+            except TimeoutError as exc:
+                last_error = exc
+                if attempt + 1 < attempts:
+                    log.warning(
+                        "[transport=serial][addr=%s] Retrying command=%s after timeout",
+                        self.port, text,
+                    )
+                    time.sleep(0.08)
+        raise last_error  # type: ignore[misc]
+
+    def configure(
+        self,
+        profile: DeviceProfile,
+        sample_rate_hz: float,
+        active_channels: Optional[Iterable[int]] = None,
+    ) -> None:
+        if profile.streaming:
+            # ERxxC storage mode streams continuously after a single `u` command.
+            # Force record mode first so a prior run cannot leave the stream toggled.
+            self.exchange_retry("M=0")
+            time.sleep(0.05)
+            active = set(range(profile.channels) if active_channels is None else active_channels)
+            for channel in range(profile.channels):
+                self.exchange_retry(f"S{channel}={int(channel in active)}")
+            # ER21C exposes its supply voltage as CH2 although it is not a sensor channel.
+            self.exchange_retry("S2=0")
+            # Streaming framing is persistent on the device; normalize it every run.
+            self.exchange_retry("O=0")
+            self.exchange_retry("F=\t")
+            self.exchange_retry("F=A")
+            self.exchange_retry("F=0")
+            self.exchange_retry(f"M={streaming_mode(sample_rate_hz, profile)}")
+            # The ER21C firmware needs a short mode-switch settling interval;
+            # a start byte sent immediately after the acknowledgement can be lost.
+            time.sleep(0.08)
+            return
+        # T-series: F=U gives values plus units; P controls TF-card sampling period.
         self.exchange("F=U")
         self.exchange(sample_rate_command(sample_rate_hz, profile).decode("ascii"))
 
@@ -260,5 +359,135 @@ class AcquisitionLoop(threading.Thread):
             elapsed = time.monotonic() - self.started_at
             log.info(
                 "Acquisition stopped: %d samples in %.1f s (target=%.1f Hz, actual=%.1f Hz, dropped=0)",
+                self.samples, elapsed, self.target_hz, self.actual_hz,
+            )
+
+
+class StreamingAcquisitionLoop(threading.Thread):
+    """Read an ERxxC continuous CRLF-delimited stream and emit UI-sized batches."""
+
+    def __init__(
+        self,
+        device: SerialResHub,
+        profile: DeviceProfile,
+        target_hz: float,
+        active_channels: Iterable[int],
+        on_batch: Callable[[tuple[Sample, ...]], None],
+        on_error: Callable[[Exception], None],
+        batch_interval_s: float = 0.05,
+    ):
+        super().__init__(name="reshub-streaming-acquisition", daemon=True)
+        self.device = device
+        self.profile = profile
+        self.target_hz = target_hz
+        self.active_channels = tuple(active_channels)
+        self.on_batch = on_batch
+        self.on_error = on_error
+        self.batch_interval_s = batch_interval_s
+        self._stop_event = threading.Event()
+        self.samples = 0
+        self.bad_frames = 0
+        self.started_at = 0.0
+        self.first_frame_at = 0.0
+        self.last_frame_at = 0.0
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    @property
+    def actual_hz(self) -> float:
+        elapsed = self.last_frame_at - self.first_frame_at
+        return (self.samples - 1) / elapsed if self.samples > 1 and elapsed > 0 else 0.0
+
+    def run(self) -> None:
+        self.started_at = time.monotonic()
+        buffer = bytearray()
+        batch: list[Sample] = []
+        last_emit = self.started_at
+        serial_port = self.device._serial
+        if serial_port is None:
+            self.on_error(ResHubError("serial port is not open"))
+            return
+        log.info(
+            "Streaming acquisition started (model=%s, target=%.1f Hz, channels=%d)",
+            self.profile.model, self.target_hz, len(self.active_channels),
+        )
+        try:
+            with self.device._lock:
+                serial_port.timeout = 0.05
+                serial_port.reset_input_buffer()
+                serial_port.write(b"u")
+                serial_port.flush()
+                retried_start = False
+                saw_stream_activity = False
+                while not self._stop_event.is_set():
+                    waiting = serial_port.in_waiting
+                    if waiting:
+                        saw_stream_activity = True
+                        buffer.extend(serial_port.read(waiting))
+                    else:
+                        time.sleep(0.0005)
+
+                    while b"\r\n" in buffer:
+                        raw, _, remainder = buffer.partition(b"\r\n")
+                        buffer[:] = remainder
+                        if not raw or raw.startswith(b"OK"):
+                            continue
+                        try:
+                            compact = parse_analog_sample(bytes(raw), expected_channels=len(self.active_channels))
+                        except ProtocolValueError as exc:
+                            self.bad_frames += 1
+                            if self.bad_frames == 1 or self.bad_frames % 100 == 0:
+                                log.warning(
+                                    "Discarded malformed streaming frame (count=%d, hex=%s): %s",
+                                    self.bad_frames, bytes(raw).hex(), exc,
+                                )
+                            continue
+                        received_at = time.monotonic()
+                        if not self.first_frame_at:
+                            self.first_frame_at = received_at
+                        self.last_frame_at = received_at
+                        timestamp = self.first_frame_at + self.samples / self.target_hz
+                        width = max(self.active_channels, default=-1) + 1
+                        values = [float("nan")] * width
+                        units = ["Ω"] * width
+                        for source, channel in enumerate(self.active_channels):
+                            values[channel] = compact.values[source] * self.profile.value_scale_to_ohms
+                        batch.append(Sample(timestamp, tuple(values), tuple(units)))
+                        self.samples += 1
+
+                    now = time.monotonic()
+                    if batch and now - last_emit >= self.batch_interval_s:
+                        self.on_batch(tuple(batch))
+                        batch.clear()
+                        last_emit = now
+                    if not self.first_frame_at and now - self.started_at > 3.0:
+                        raise TimeoutError(f"no streaming data from {self.device.port} after 3 seconds")
+                    if (
+                        not self.first_frame_at
+                        and not saw_stream_activity
+                        and not retried_start
+                        and now - self.started_at > 1.75
+                    ):
+                        serial_port.write(b"u")
+                        serial_port.flush()
+                        retried_start = True
+
+                if batch:
+                    self.on_batch(tuple(batch))
+        except Exception as exc:
+            self.on_error(exc)
+        finally:
+            # M=0 stops storage-mode streaming and also recovers timeout/error paths.
+            try:
+                serial_port.write(b"M=0")
+                serial_port.flush()
+                time.sleep(0.08)
+                serial_port.reset_input_buffer()
+            except Exception:
+                log.exception("Failed to return %s to record mode", self.device.port)
+            elapsed = time.monotonic() - self.started_at
+            log.info(
+                "Streaming acquisition stopped: %d samples in %.1f s (target=%.1f Hz, actual=%.1f Hz)",
                 self.samples, elapsed, self.target_hz, self.actual_hz,
             )
