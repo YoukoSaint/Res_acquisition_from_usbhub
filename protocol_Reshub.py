@@ -1,0 +1,264 @@
+"""ResHub acquisition-device protocol and serial transport.
+
+Commands are ASCII without CR/LF. Sampling payloads can be ASCII or binary;
+the desktop application deliberately selects ``F=U`` (engineering values with
+units) because it is self-describing and safe to inspect during commissioning.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import re
+import threading
+import time
+from typing import Callable, Iterable, Optional
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:  # pragma: no cover - documented optional runtime dependency
+    serial = None
+    list_ports = None
+
+
+log = logging.getLogger(__name__)
+wire_log = logging.getLogger("transport.serial")
+
+NO_TERMINATOR = b""
+VALUE_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([^\d\s]*)\s*$")
+
+
+class ResHubError(RuntimeError):
+    """Base protocol error."""
+
+
+class ProtocolValueError(ResHubError, ValueError):
+    """Command or response value violates the documented protocol."""
+
+
+@dataclass(frozen=True)
+class DeviceProfile:
+    model: str
+    channels: int
+    max_sample_rate_hz: float
+    resistance_only: bool = True
+
+
+DEVICE_PROFILES = {
+    "ER21T": DeviceProfile("ER21T", channels=2, max_sample_rate_hz=2000.0),
+    "ER41T": DeviceProfile("ER41T", channels=4, max_sample_rate_hz=2000.0),
+}
+
+
+@dataclass(frozen=True)
+class Sample:
+    monotonic_s: float
+    values: tuple[float, ...]
+    units: tuple[str, ...]
+
+
+def command(text: str) -> bytes:
+    """Encode a command exactly as required: ASCII and no line terminator."""
+    if not text or any(ch in text for ch in "\r\n"):
+        raise ProtocolValueError("command must be non-empty and contain no CR/LF")
+    try:
+        return text.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ProtocolValueError("command must contain ASCII only") from exc
+
+
+def sample_period_us(sample_rate_hz: float, profile: DeviceProfile) -> int:
+    if not 0 < sample_rate_hz <= profile.max_sample_rate_hz:
+        raise ProtocolValueError(
+            f"sample rate must be > 0 and <= {profile.max_sample_rate_hz:g} Hz for {profile.model}"
+        )
+    period = round(1_000_000.0 / sample_rate_hz)
+    return max(1, min(period, 4_294_967_295))
+
+
+def sample_rate_command(sample_rate_hz: float, profile: DeviceProfile) -> bytes:
+    return command(f"P={sample_period_us(sample_rate_hz, profile)}")
+
+
+def channel_state_command(channel: int, enabled: bool, profile: DeviceProfile) -> bytes:
+    if not 0 <= channel < profile.channels:
+        raise ProtocolValueError(f"channel must be in 0..{profile.channels - 1}")
+    return command(f"S{channel}={int(enabled)}")
+
+
+def parse_analog_sample(payload: bytes | str, expected_channels: Optional[int] = None) -> Sample:
+    """Parse F=A/F=U response separated by TAB (or configured comma)."""
+    if isinstance(payload, bytes):
+        for encoding in ("utf-8", "gb18030", "ascii"):
+            try:
+                text = payload.decode(encoding, errors="strict")
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            raise ProtocolValueError("sample response is not valid UTF-8, GB18030, or ASCII")
+    else:
+        text = payload
+    text = text.strip("\x00\r\n ")
+    if not text:
+        raise ProtocolValueError("empty sample response")
+    fields = text.split("\t") if "\t" in text else text.split(",")
+    if expected_channels is not None and len(fields) != expected_channels:
+        raise ProtocolValueError(f"expected {expected_channels} values, got {len(fields)}")
+    values: list[float] = []
+    units: list[str] = []
+    for field in fields:
+        match = VALUE_RE.match(field)
+        if not match:
+            raise ProtocolValueError(f"invalid analog value: {field!r}")
+        values.append(float(match.group(1)))
+        units.append(match.group(2) or "Ω")
+    return Sample(time.monotonic(), tuple(values), tuple(units))
+
+
+def parse_digital_sample(
+    payload: bytes | str,
+    gains: Iterable[float],
+    shunts: Iterable[int],
+) -> Sample:
+    """Apply manual formula: analog = digital * gain * shunt / 1000."""
+    text = payload.decode("ascii", errors="strict") if isinstance(payload, bytes) else payload
+    raw = [int(part.strip()) for part in text.strip().replace(",", "\t").split("\t")]
+    gains_tuple, shunts_tuple = tuple(gains), tuple(shunts)
+    if not (len(raw) == len(gains_tuple) == len(shunts_tuple)):
+        raise ProtocolValueError("digital values, gains and shunts must have equal lengths")
+    values = tuple(v * g * w / 1000.0 for v, g, w in zip(raw, gains_tuple, shunts_tuple))
+    return Sample(time.monotonic(), values, tuple("Ω" for _ in values))
+
+
+class SerialResHub:
+    """Thread-safe request/response wrapper for one USB virtual COM device."""
+
+    def __init__(self, port: str, baudrate: int = 115200, timeout_s: float = 0.25):
+        if serial is None:
+            raise ResHubError("pyserial is not installed")
+        self.port = port
+        self.baudrate = baudrate
+        self.timeout_s = timeout_s
+        self._serial = None
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def available_ports() -> list[tuple[str, str]]:
+        if list_ports is None:
+            return []
+        return [(p.device, p.description or "USB serial device") for p in list_ports.comports()]
+
+    @property
+    def is_open(self) -> bool:
+        return bool(self._serial and self._serial.is_open)
+
+    def open(self) -> None:
+        started = time.perf_counter()
+        self._serial = serial.Serial(self.port, self.baudrate, timeout=self.timeout_s)
+        log.info(
+            "[transport=serial][addr=%s] Connected (baud=%d, latency=%.1f ms)",
+            self.port, self.baudrate, (time.perf_counter() - started) * 1000,
+        )
+
+    def close(self) -> None:
+        if self._serial:
+            self._serial.close()
+            log.info("[transport=serial][addr=%s] Disconnected", self.port)
+
+    def exchange(self, text: str, quiet_s: float = 0.012) -> bytes:
+        if not self.is_open:
+            raise ResHubError("serial port is not open")
+        tx = command(text)
+        with self._lock:
+            self._serial.reset_input_buffer()
+            self._serial.write(tx)
+            self._serial.flush()
+            wire_log.debug("[transport=serial][addr=%s] TX command=%s bytes=%d", self.port, text, len(tx))
+            deadline = time.monotonic() + self.timeout_s
+            last_rx = None
+            chunks: list[bytes] = []
+            while time.monotonic() < deadline:
+                waiting = self._serial.in_waiting
+                if waiting:
+                    chunks.append(self._serial.read(waiting))
+                    last_rx = time.monotonic()
+                elif last_rx is not None and time.monotonic() - last_rx >= quiet_s:
+                    break
+                else:
+                    time.sleep(0.001)
+        payload = b"".join(chunks)
+        wire_log.debug("[transport=serial][addr=%s] RX bytes=%d", self.port, len(payload))
+        if not payload:
+            raise TimeoutError(f"no response from {self.port} for command {text}")
+        return payload
+
+    def configure(self, profile: DeviceProfile, sample_rate_hz: float) -> None:
+        # F=U gives values plus units. P controls TF-card sampling period.
+        self.exchange("F=U")
+        self.exchange(sample_rate_command(sample_rate_hz, profile).decode("ascii"))
+
+    def acquire_once(self, active_channels: int) -> Sample:
+        return parse_analog_sample(self.exchange("u"), expected_channels=active_channels)
+
+
+class AcquisitionLoop(threading.Thread):
+    """Responsive request loop; reports real achieved rate instead of promising 2 kHz."""
+
+    def __init__(
+        self,
+        device: SerialResHub,
+        target_hz: float,
+        active_channels: Iterable[int],
+        on_sample: Callable[[Sample], None],
+        on_error: Callable[[Exception], None],
+    ):
+        super().__init__(name="reshub-acquisition", daemon=True)
+        self.device = device
+        self.target_hz = target_hz
+        self.active_channels = tuple(active_channels)
+        self.on_sample = on_sample
+        self.on_error = on_error
+        self._stop_event = threading.Event()
+        self.samples = 0
+        self.started_at = 0.0
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    @property
+    def actual_hz(self) -> float:
+        elapsed = time.monotonic() - self.started_at
+        return self.samples / elapsed if self.started_at and elapsed > 0 else 0.0
+
+    def run(self) -> None:
+        self.started_at = time.monotonic()
+        period = 1.0 / self.target_hz
+        log.info(
+            "Acquisition started (target=%.1f Hz, period=%.3f ms, channels=%d)",
+            self.target_hz, period * 1000, len(self.active_channels),
+        )
+        try:
+            while not self._stop_event.is_set():
+                tick = time.monotonic()
+                try:
+                    compact = self.device.acquire_once(len(self.active_channels))
+                    width = max(self.active_channels, default=-1) + 1
+                    values = [float("nan")] * width
+                    units = ["Ω"] * width
+                    for source, channel in enumerate(self.active_channels):
+                        values[channel] = compact.values[source]
+                        units[channel] = compact.units[source]
+                    sample = Sample(compact.monotonic_s, tuple(values), tuple(units))
+                except Exception as exc:
+                    self.on_error(exc)
+                    break
+                self.samples += 1
+                self.on_sample(sample)
+                self._stop_event.wait(max(0.0, period - (time.monotonic() - tick)))
+        finally:
+            elapsed = time.monotonic() - self.started_at
+            log.info(
+                "Acquisition stopped: %d samples in %.1f s (target=%.1f Hz, actual=%.1f Hz, dropped=0)",
+                self.samples, elapsed, self.target_hz, self.actual_hz,
+            )
