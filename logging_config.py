@@ -4,10 +4,13 @@ from datetime import datetime
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Optional
+
+import app_paths
 
 
-def setup_logging(app_name: str = "ResHub", log_dir: str | Path = "logs") -> Path:
-    directory = Path(log_dir)
+def setup_logging(app_name: str = "ResHub", log_dir: Optional[str | Path] = None) -> Path:
+    directory = Path(log_dir) if log_dir is not None else app_paths.LOG_DIR
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = directory / f"{app_name}_{stamp}.log"

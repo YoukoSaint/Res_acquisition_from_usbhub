@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 wire_log = logging.getLogger("transport.serial")
 
 NO_TERMINATOR = b""
+MAX_FRAME_BUFFER_BYTES = 64 * 1024  # a stream that never sends CRLF must not grow without bound
 VALUE_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([^\d\s]*)\s*$")
 
 
@@ -45,20 +46,69 @@ class DeviceProfile:
     streaming: bool = False
     sample_rate_modes: tuple[tuple[float, int], ...] = ()
     value_scale_to_ohms: float = 1.0
+    series: str = ""
+    # Extra channel the firmware exposes for its supply voltage; it is switched
+    # off before streaming so it does not show up as an additional column.
+    supply_channel: Optional[int] = None
+    # True when the profile comes from the manual only and has not been run on hardware.
+    experimental: bool = False
+    note: str = ""
 
 
+STREAM_MODES = ((2, 8), (5, 9), (10, 10), (20, 11), (50, 12), (100, 13), (200, 14), (500, 15))
+_UNTESTED_C_SERIES = (
+    "Taken from the communication manual and not yet exercised on hardware. "
+    "Assumes the ER21C streaming framing and MΩ value scale."
+)
+
+# Boards that appear in the UI's board selector, in display order. ER21A (TTL
+# serial) and ER21B (Bluetooth only) are not USB virtual-COM devices and are
+# intentionally not listed.
 DEVICE_PROFILES = {
     "ER21C": DeviceProfile(
         "ER21C",
         channels=2,
         max_sample_rate_hz=500.0,
         streaming=True,
-        sample_rate_modes=((2, 8), (5, 9), (10, 10), (20, 11), (50, 12), (100, 13), (200, 14), (500, 15)),
+        sample_rate_modes=STREAM_MODES,
         value_scale_to_ohms=1_000_000.0,
+        series="C",
+        supply_channel=2,
     ),
-    "ER21T": DeviceProfile("ER21T", channels=2, max_sample_rate_hz=2000.0),
-    "ER41T": DeviceProfile("ER41T", channels=4, max_sample_rate_hz=2000.0),
+    "ER41C": DeviceProfile(
+        "ER41C", channels=4, max_sample_rate_hz=500.0, streaming=True,
+        sample_rate_modes=STREAM_MODES, value_scale_to_ohms=1_000_000.0,
+        series="C", supply_channel=4, experimental=True, note=_UNTESTED_C_SERIES,
+    ),
+    "ER81C": DeviceProfile(
+        "ER81C", channels=8, max_sample_rate_hz=500.0, streaming=True,
+        sample_rate_modes=STREAM_MODES, value_scale_to_ohms=1_000_000.0,
+        series="C", supply_channel=8, experimental=True, note=_UNTESTED_C_SERIES,
+    ),
+    "ERK1C": DeviceProfile(
+        "ERK1C", channels=20, max_sample_rate_hz=500.0, streaming=True,
+        sample_rate_modes=STREAM_MODES, value_scale_to_ohms=1_000_000.0,
+        series="C", supply_channel=20, experimental=True,
+        note=_UNTESTED_C_SERIES + " Minimum range is 500 Ω.",
+    ),
+    "ER21T": DeviceProfile("ER21T", channels=2, max_sample_rate_hz=2000.0, series="T"),
+    "ER41T": DeviceProfile("ER41T", channels=4, max_sample_rate_hz=2000.0, series="T"),
 }
+MAX_CHANNELS = max(profile.channels for profile in DEVICE_PROFILES.values())
+
+
+def profile_summary(profile: DeviceProfile) -> dict:
+    """JSON-friendly description of a board for the web UI."""
+    return {
+        "model": profile.model,
+        "series": profile.series,
+        "channels": profile.channels,
+        "max_sample_rate_hz": profile.max_sample_rate_hz,
+        "streaming": profile.streaming,
+        "sample_rates": [rate for rate, _ in profile.sample_rate_modes],
+        "experimental": profile.experimental,
+        "note": profile.note,
+    }
 
 
 @dataclass(frozen=True)
@@ -225,21 +275,22 @@ class SerialResHub:
             log.info("[transport=serial][addr=%s] Disconnected", self.port)
 
     def exchange(self, text: str, quiet_s: float = 0.012) -> bytes:
-        if not self.is_open:
+        port = self._serial
+        if port is None or not port.is_open:
             raise ResHubError("serial port is not open")
         tx = command(text)
         with self._lock:
-            self._serial.reset_input_buffer()
-            self._serial.write(tx)
-            self._serial.flush()
+            port.reset_input_buffer()
+            port.write(tx)
+            port.flush()
             wire_log.debug("[transport=serial][addr=%s] TX command=%s bytes=%d", self.port, text, len(tx))
             deadline = time.monotonic() + self.timeout_s
             last_rx = None
             chunks: list[bytes] = []
             while time.monotonic() < deadline:
-                waiting = self._serial.in_waiting
+                waiting = port.in_waiting
                 if waiting:
-                    chunks.append(self._serial.read(waiting))
+                    chunks.append(port.read(waiting))
                     last_rx = time.monotonic()
                 elif last_rx is not None and time.monotonic() - last_rx >= quiet_s:
                     break
@@ -281,8 +332,7 @@ class SerialResHub:
             active = set(range(profile.channels) if active_channels is None else active_channels)
             for channel in range(profile.channels):
                 self.exchange_retry(f"S{channel}={int(channel in active)}")
-            # ER21C exposes its supply voltage as CH2 although it is not a sensor channel.
-            self.exchange_retry("S2=0")
+            self._disable_supply_channel(profile)
             # Streaming framing is persistent on the device; normalize it every run.
             self.exchange_retry("O=0")
             self.exchange_retry("F=\t")
@@ -296,6 +346,25 @@ class SerialResHub:
         # T-series: F=U gives values plus units; P controls TF-card sampling period.
         self.exchange("F=U")
         self.exchange(sample_rate_command(sample_rate_hz, profile).decode("ascii"))
+
+    def _disable_supply_channel(self, profile: DeviceProfile) -> None:
+        """Keep the firmware's supply-voltage pseudo channel out of the stream.
+
+        ER21C exposes it as CH2 although it is not a sensor channel. For
+        experimental profiles the equivalent channel number is a guess, so a
+        missing acknowledgement is logged instead of aborting the run.
+        """
+        if profile.supply_channel is None:
+            return
+        try:
+            self.exchange_retry(f"S{profile.supply_channel}=0")
+        except TimeoutError:
+            if not profile.experimental:
+                raise
+            log.warning(
+                "[transport=serial][addr=%s] %s did not acknowledge S%d=0; continuing (experimental profile)",
+                self.port, profile.model, profile.supply_channel,
+            )
 
     def acquire_once(self, active_channels: int) -> Sample:
         return parse_analog_sample(self.exchange("u"), expected_channels=active_channels)
@@ -425,6 +494,13 @@ class StreamingAcquisitionLoop(threading.Thread):
                     if waiting:
                         saw_stream_activity = True
                         buffer.extend(serial_port.read(waiting))
+                        if len(buffer) > MAX_FRAME_BUFFER_BYTES:
+                            self.bad_frames += 1
+                            log.warning(
+                                "Discarded %d bytes without a frame terminator (count=%d)",
+                                len(buffer), self.bad_frames,
+                            )
+                            buffer.clear()
                     else:
                         time.sleep(0.0005)
 
@@ -480,6 +556,7 @@ class StreamingAcquisitionLoop(threading.Thread):
         finally:
             # M=0 stops storage-mode streaming and also recovers timeout/error paths.
             try:
+                serial_port.timeout = self.device.timeout_s  # restore after the 50 ms streaming timeout
                 serial_port.write(b"M=0")
                 serial_port.flush()
                 time.sleep(0.08)

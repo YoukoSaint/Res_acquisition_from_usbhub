@@ -1,0 +1,5 @@
+# Web UI (python main.py --ui web). Does not need PyQt5.
+pyserial>=3.5,<4
+fastapi>=0.100,<1
+pydantic>=2,<3
+uvicorn[standard]>=0.23,<1

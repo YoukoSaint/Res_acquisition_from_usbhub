@@ -1,18 +1,18 @@
 """Render deterministic UI screenshots for release documentation."""
 from __future__ import annotations
 
-from pathlib import Path
 import sys
 
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QApplication
 
+import app_paths
 from logging_config import setup_logging
 from main_window import MainWindow
 
 
 def main() -> int:
-    output = Path("screenshots")
+    output = app_paths.SCREENSHOT_DIR
     output.mkdir(exist_ok=True)
     setup_logging()
     app = QApplication(sys.argv)

@@ -1,0 +1,448 @@
+/* ResHub web UI. Everything user- or device-supplied is inserted with
+   textContent / value, never innerHTML. */
+(function () {
+  "use strict";
+
+  const MAX_POINTS = 30000;          // 30 s of data at 500 Hz, matches the Qt plot
+  const SAVE_DELAY_MS = 400;
+  const RECONNECT_MS = 1500;
+  const LOG_LINES = 500;
+  const COLOR_ROLES = [
+    ["TEXT", "Text"], ["LIGHT", "Surface"], ["DARK", "Background"],
+    ["LINE", "Borders"], ["ACCENT", "Accent"], ["GRID", "Chart grid"],
+  ];
+  const HEX = /^#[0-9A-Fa-f]{6}$/;
+  const NAN_TEXT = "— Ω";
+
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    boards: [], byModel: {}, settings: null, palette: null,
+    model: null, running: false, connected: false, demo: false,
+    times: [], series: [], plot: null, ws: null,
+  };
+
+  /* ── helpers ───────────────────────────────────────────── */
+  async function api(path, options) {
+    const response = await fetch(path, options);
+    let body = null;
+    try { body = await response.json(); } catch (_) { /* empty body */ }
+    if (!response.ok) {
+      const detail = body && body.detail;
+      const message = typeof detail === "string" ? detail
+        : Array.isArray(detail) ? detail.map((d) => d.msg).join("; ") : `HTTP ${response.status}`;
+      throw new Error(message);
+    }
+    return body;
+  }
+  const post = (path, payload) => api(path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+
+  function el(tag, props, children) {
+    const node = Object.assign(document.createElement(tag), props || {});
+    (children || []).forEach((child) => node.append(child));
+    return node;
+  }
+
+  function log(line) {
+    const pane = $("log");
+    const lines = pane.textContent.split("\n").filter(Boolean);
+    lines.push(line);
+    pane.textContent = lines.slice(-LOG_LINES).join("\n") + "\n";
+    pane.scrollTop = pane.scrollHeight;
+  }
+  const stamp = () => new Date().toTimeString().slice(0, 8);
+
+  function formatResistance(value) {
+    if (value === null || value === undefined || !Number.isFinite(value)) return NAN_TEXT;
+    const magnitude = Math.abs(value);
+    const fmt = (v) => Number(v.toPrecision(5)).toLocaleString("en-US", { maximumFractionDigits: 6 });
+    if (magnitude >= 1e6) return `${fmt(value / 1e6)} MΩ`;
+    if (magnitude >= 1e3) return `${fmt(value / 1e3)} kΩ`;
+    return `${fmt(value)} Ω`;
+  }
+
+  /* ── settings (per-board memory) ───────────────────────── */
+  let saveTimer = null;
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveSettings, SAVE_DELAY_MS);
+  }
+
+  function boardPrefs(model) { return (state.settings.board_prefs || {})[model] || {}; }
+
+  function rememberCurrentBoard() {
+    const prefs = state.settings.board_prefs = state.settings.board_prefs || {};
+    prefs[state.model] = { sample_rate_hz: currentRate(), channels: activeChannels() };
+  }
+
+  async function saveSettings() {
+    clearTimeout(saveTimer);
+    if (!state.model) return;
+    rememberCurrentBoard();
+    const patch = {
+      model: state.model,
+      baudrate: Number($("baud").value),
+      sample_rate_hz: currentRate(),
+      window_seconds: Number($("window").value),
+      palette_visible: !$("layout").classList.contains("palette-hidden"),
+      board_prefs: { [state.model]: state.settings.board_prefs[state.model] },
+    };
+    try {
+      await post("/api/settings", patch);
+    } catch (error) {
+      log(`${stamp()}  ERROR    Save failed: ${error.message}`);
+    }
+  }
+
+  /* ── board + channel selection ─────────────────────────── */
+  function currentRate() {
+    const value = Number($("rate").value);
+    return Number.isFinite(value) && value > 0 ? value : 10;
+  }
+
+  function activeChannels() {
+    return [...document.querySelectorAll("#channel-list input")]
+      .filter((box) => box.checked).map((box) => Number(box.dataset.channel));
+  }
+
+  function buildBoardList() {
+    const list = $("board-list");
+    list.replaceChildren();
+    state.boards.forEach((board) => {
+      const box = el("input", { type: "checkbox", name: "board", value: board.model });
+      box.dataset.model = board.model;
+      box.addEventListener("change", () => onBoardPicked(board.model, box));
+      const text = `${board.model}   ${board.channels} ch · ${board.max_sample_rate_hz} Hz`;
+      const label = el("label", { className: "check", title: board.note || "" }, [box, el("span", { textContent: text })]);
+      if (board.experimental) label.append(el("span", { className: "badge-untested", textContent: " · untested" }));
+      list.append(label);
+    });
+  }
+
+  function syncBoardBoxes() {
+    document.querySelectorAll("#board-list input").forEach((box) => {
+      box.checked = box.dataset.model === state.model;
+    });
+  }
+
+  function onBoardPicked(model, box) {
+    if (state.running) { box.checked = model === state.model; return; }
+    if (model === state.model) { box.checked = true; return; }  // exactly one board stays selected
+    rememberCurrentBoard();
+    selectBoard(model);
+    scheduleSave();
+  }
+
+  function selectBoard(model) {
+    state.model = model;
+    const board = state.byModel[model];
+    const prefs = boardPrefs(model);
+    syncBoardBoxes();
+
+    const rate = $("rate");
+    rate.max = board.max_sample_rate_hz;
+    rate.step = board.streaming ? 1 : "any";
+    let value = prefs.sample_rate_hz !== undefined ? prefs.sample_rate_hz : Number(rate.value) || 10;
+    if (board.sample_rates.length) {
+      value = board.sample_rates.reduce((best, r) => (Math.abs(r - value) < Math.abs(best - value) ? r : best));
+    }
+    rate.value = value;
+
+    const saved = prefs.channels;
+    const list = $("channel-list");
+    list.replaceChildren();
+    for (let index = 0; index < board.channels; index += 1) {
+      const box = el("input", { type: "checkbox", checked: saved ? saved.includes(index) : true });
+      box.dataset.channel = index;
+      box.addEventListener("change", () => { updateVisibility(); scheduleSave(); });
+      list.append(el("label", { className: "check" }, [box, el("span", { textContent: `CH${index}` })]));
+    }
+
+    let note = board.streaming
+      ? `${model}: continuous USB streaming, maximum ${board.max_sample_rate_hz} Hz.\nAvailable rates: ${board.sample_rates.join(", ")} Hz.`
+      : `${model}: device ceiling ${board.max_sample_rate_hz} Hz.\nUSB request rate is measured live.`;
+    if (board.experimental) note += `\n${board.note}`;
+    $("note").textContent = note;
+
+    buildMetrics();
+    resetData();
+    buildPlot();
+  }
+
+  /* ── metrics + plot ────────────────────────────────────── */
+  function channelColor(index) { return state.palette.channels[index] || "#FFFFFF"; }
+
+  function buildMetrics() {
+    const board = state.byModel[state.model];
+    const grid = $("metrics");
+    grid.replaceChildren();
+    for (let index = 0; index < board.channels; index += 1) {
+      const value = el("div", { className: "value", textContent: NAN_TEXT });
+      value.id = `metric-${index}`;
+      const card = el("div", { className: "metric" }, [el("div", { className: "name", textContent: `CH${index}  RESISTANCE` }), value]);
+      card.id = `card-${index}`;
+      grid.append(card);
+    }
+    updateVisibility();
+  }
+
+  function updateVisibility() {
+    const active = new Set(activeChannels());
+    const count = state.byModel[state.model].channels;
+    for (let index = 0; index < count; index += 1) {
+      $(`card-${index}`).style.display = active.has(index) ? "" : "none";
+    }
+    if (state.plot) state.series.forEach((_, i) => state.plot.setSeries(i + 1, { show: active.has(i) }));
+  }
+
+  function resetData() {
+    const count = state.byModel[state.model].channels;
+    state.times = [];
+    state.series = Array.from({ length: count }, () => []);
+  }
+
+  function buildPlot() {
+    const box = $("plot");
+    if (state.plot) { state.plot.destroy(); state.plot = null; }
+    const count = state.byModel[state.model].channels;
+    const c = state.palette.colors;
+    const axis = { stroke: c.TEXT, grid: { stroke: c.GRID, width: 1 }, ticks: { stroke: c.LINE, width: 1 } };
+    const options = {
+      width: Math.max(300, box.clientWidth), height: Math.max(220, box.clientHeight),
+      scales: { x: { time: false } },
+      axes: [
+        { ...axis, label: "Elapsed (s)", labelFont: "12px Segoe UI" },
+        { ...axis, label: "Resistance (Ω)", labelFont: "12px Segoe UI", size: 80 },
+      ],
+      series: [{ label: "t (s)" }].concat(Array.from({ length: count }, (_, i) => ({
+        label: `CH${i}`, stroke: channelColor(i), width: 2, spanGaps: false,
+        show: activeChannels().includes(i),
+      }))),
+      legend: { live: false },
+    };
+    state.plot = new uPlot(options, [[]].concat(state.series), box);
+  }
+
+  function redraw() {
+    if (!state.plot) return;
+    const windowSeconds = Number($("window").value) || 30;
+    const last = state.times.length ? state.times[state.times.length - 1] : 0;
+    state.plot.setData([state.times].concat(state.series), false);
+    state.plot.setScale("x", { min: Math.max(0, last - windowSeconds), max: Math.max(windowSeconds, last) });
+  }
+
+  let redrawQueued = false;
+  function queueRedraw() {
+    if (redrawQueued) return;
+    redrawQueued = true;
+    requestAnimationFrame(() => { redrawQueued = false; redraw(); });
+  }
+
+  function onBatch(message) {
+    const times = message.t;
+    if (!Array.isArray(times) || !times.length) return;
+    const rows = times.length;
+    state.times.push(...times);
+    state.series.forEach((column, index) => {
+      const incoming = message.ch[String(index)];
+      if (incoming) column.push(...incoming); else column.push(...new Array(rows).fill(null));
+    });
+    const overflow = state.times.length - MAX_POINTS;
+    if (overflow > 0) {
+      state.times.splice(0, overflow);
+      state.series.forEach((column) => column.splice(0, overflow));
+    }
+    Object.keys(message.ch).forEach((key) => {
+      const card = $(`metric-${key}`);
+      if (card) card.textContent = formatResistance(message.ch[key][rows - 1]);
+    });
+    queueRedraw();
+  }
+
+  /* ── palette ───────────────────────────────────────────── */
+  function applyPalette(palette) {
+    state.palette = palette;
+    const root = document.documentElement.style;
+    Object.entries(palette.colors).forEach(([role, value]) => root.setProperty(`--${role.toLowerCase()}`, value));
+    if (state.model) buildPlot();
+  }
+
+  function colorRow(label, value, onChange) {
+    const text = el("input", { type: "text", maxLength: 7, value });
+    const picker = el("input", { type: "color", value });
+    const swatch = (hex) => { text.value = hex; picker.value = hex.toLowerCase(); text.classList.remove("invalid"); };
+    text.addEventListener("change", () => {
+      const hex = text.value.trim();
+      if (HEX.test(hex)) { swatch(hex.toUpperCase()); onChange(hex.toUpperCase()); }
+      else { text.classList.add("invalid"); text.value = value; }
+    });
+    picker.addEventListener("input", () => { swatch(picker.value.toUpperCase()); onChange(picker.value.toUpperCase()); });
+    return el("div", { className: "swatch-row" }, [el("span", { className: "name", textContent: label }), text, picker]);
+  }
+
+  let paletteTimer = null;
+  function pushPalette(patch) {
+    clearTimeout(paletteTimer);
+    paletteTimer = setTimeout(async () => {
+      try {
+        const result = await post("/api/settings", patch);
+        applyPalette(result.palette);
+      } catch (error) { log(`${stamp()}  ERROR    Palette save failed: ${error.message}`); }
+    }, SAVE_DELAY_MS);
+  }
+
+  function buildPaletteEditor() {
+    const colors = $("palette-colors"), channels = $("palette-channels");
+    colors.replaceChildren(); channels.replaceChildren();
+    COLOR_ROLES.forEach(([role, label]) => {
+      colors.append(colorRow(label, state.palette.colors[role], (hex) => {
+        state.palette.colors[role] = hex;
+        document.documentElement.style.setProperty(`--${role.toLowerCase()}`, hex);
+        pushPalette({ colors: { [role]: hex } });
+      }));
+    });
+    for (let index = 0; index < 4; index += 1) {
+      channels.append(colorRow(`CH${index}`, state.palette.channels[index], (hex) => {
+        const overrides = state.palette.channels.slice(0, 4).map((c, i) => (i === index ? hex : c));
+        state.palette.channels[index] = hex;
+        pushPalette({ channel_colors: overrides });
+      }));
+    }
+  }
+
+  /* ── connection, start/stop ────────────────────────────── */
+  function renderState(info) {
+    state.running = !!info.running;
+    state.connected = !!info.connected;
+    $("badge").textContent = info.demo ? "●  DEMO STREAM" : state.connected ? "●  CONNECTED" : "●  DISCONNECTED";
+    $("connect").textContent = state.connected ? "Disconnect" : "Connect";
+    $("connect").disabled = state.demo || state.running;
+    $("start").disabled = state.running;
+    $("stop").disabled = !state.running;
+    document.querySelectorAll("#board-list input, #channel-list input, #port, #baud, #rate, #refresh, #save")
+      .forEach((node) => { node.disabled = state.running; });
+    $("status").textContent = state.running ? "Acquiring" : $("status").textContent === "Acquiring" ? "Stopped" : $("status").textContent;
+  }
+
+  async function refreshPorts() {
+    try {
+      const { ports } = await api("/api/ports");
+      const select = $("port");
+      const previous = select.value;
+      select.replaceChildren();
+      ports.forEach((port) => select.append(el("option", { value: port.device, textContent: `${port.device} — ${port.description}` })));
+      if (!ports.length && state.demo) select.append(el("option", { value: "DEMO", textContent: "DEMO — simulated device" }));
+      if ([...select.options].some((o) => o.value === previous)) select.value = previous;
+      log(`${stamp()}  INFO     Discovery completed: ports=${ports.length}`);
+    } catch (error) { log(`${stamp()}  ERROR    ${error.message}`); }
+  }
+
+  async function onConnect() {
+    try {
+      if (state.connected) { await post("/api/disconnect"); return; }
+      const result = await post("/api/connect", { port: $("port").value, baudrate: Number($("baud").value) });
+      if (result.model && result.model !== state.model && !state.running) { selectBoard(result.model); scheduleSave(); }
+      $("status").textContent = `Connected: ${result.detected} on ${$("port").value}`;
+    } catch (error) { $("status").textContent = `Error: ${error.message}`; log(`${stamp()}  ERROR    ${error.message}`); }
+  }
+
+  async function onStart() {
+    const channels = activeChannels();
+    if (!channels.length) { $("status").textContent = "Enable at least one channel."; return; }
+    try {
+      await saveSettings();
+      await post("/api/start", { model: state.model, sample_rate_hz: currentRate(), channels });
+    } catch (error) { $("status").textContent = `Error: ${error.message}`; log(`${stamp()}  ERROR    ${error.message}`); }
+  }
+
+  async function onStop() {
+    try { await post("/api/stop"); $("status").textContent = "Stopped"; }
+    catch (error) { log(`${stamp()}  ERROR    ${error.message}`); }
+  }
+
+  /* ── websocket ─────────────────────────────────────────── */
+  function connectSocket() {
+    const scheme = location.protocol === "https:" ? "wss" : "ws";
+    const socket = new WebSocket(`${scheme}://${location.host}/ws`);
+    state.ws = socket;
+    socket.onmessage = (event) => {
+      const message = JSON.parse(event.data);
+      switch (message.type) {
+        case "batch": onBatch(message); break;
+        case "status": renderState(message); break;
+        case "reset": resetData(); redraw(); document.querySelectorAll(".metric .value").forEach((n) => { n.textContent = NAN_TEXT; }); break;
+        case "stats":
+          $("rates").textContent = `Target ${message.target.toFixed(1)} Hz   /   Actual ${message.actual.toFixed(1)} Hz   /   Samples ${message.samples.toLocaleString("en-US")}   /   Bad ${message.bad.toLocaleString("en-US")}`;
+          break;
+        case "error": $("status").textContent = `Error: ${message.message}`; break;
+        case "log": log(message.message); break;
+        default: break;
+      }
+    };
+    socket.onclose = () => setTimeout(connectSocket, RECONNECT_MS);
+  }
+
+  function togglePalette() {
+    const layout = $("layout");
+    const hidden = layout.classList.toggle("palette-hidden");
+    $("palette-toggle").textContent = hidden ? "◀" : "▶";
+    $("palette-toggle").title = hidden ? "Show color palette" : "Hide color palette";
+    if (state.plot) buildPlot();
+    scheduleSave();
+  }
+
+  /* ── start-up ──────────────────────────────────────────── */
+  async function init() {
+    const [boards, settings, palette] = await Promise.all([api("/api/boards"), api("/api/settings"), api("/api/palette")]);
+    state.boards = boards.boards;
+    state.byModel = Object.fromEntries(boards.boards.map((b) => [b.model, b]));
+    state.demo = boards.demo;
+    state.settings = settings;
+    $("baud").value = String(settings.baudrate);
+    $("window").value = settings.window_seconds;
+    $("rate").value = settings.sample_rate_hz;
+    state.palette = palette;
+    applyPalette(palette);
+    buildPaletteEditor();
+    buildBoardList();
+    selectBoard(settings.model in state.byModel ? settings.model : state.boards[0].model);
+    if (!settings.palette_visible) togglePalette();
+    await refreshPorts();
+    renderState(await api("/api/state"));
+
+    $("refresh").addEventListener("click", refreshPorts);
+    $("connect").addEventListener("click", onConnect);
+    $("start").addEventListener("click", onStart);
+    $("stop").addEventListener("click", onStop);
+    $("save").addEventListener("click", () => { saveSettings(); $("status").textContent = "Settings saved — click Start to apply and acquire"; });
+    $("palette-toggle").addEventListener("click", togglePalette);
+    $("palette-reset").addEventListener("click", async () => {
+      try { applyPalette(await post("/api/palette/reset")); buildPaletteEditor(); }
+      catch (error) { log(`${stamp()}  ERROR    ${error.message}`); }
+    });
+    $("rate").addEventListener("change", () => {
+      const board = state.byModel[state.model];
+      if (board.sample_rates.length) {
+        const value = currentRate();
+        $("rate").value = board.sample_rates.reduce((best, r) => (Math.abs(r - value) < Math.abs(best - value) ? r : best));
+      }
+      scheduleSave();
+    });
+    $("window").addEventListener("change", () => { scheduleSave(); queueRedraw(); });
+    $("baud").addEventListener("change", scheduleSave);
+    window.addEventListener("resize", () => {
+      if (state.plot) state.plot.setSize({ width: Math.max(300, $("plot").clientWidth), height: Math.max(220, $("plot").clientHeight) });
+    });
+    window.addEventListener("beforeunload", () => {
+      if (state.model) {
+        rememberCurrentBoard();
+        navigator.sendBeacon && void 0;  // settings are autosaved on every change; nothing to flush
+      }
+    });
+    connectSocket();
+  }
+
+  init().catch((error) => { document.body.prepend(el("pre", { textContent: `Failed to start: ${error.message}` })); });
+})();

@@ -3,19 +3,18 @@ from __future__ import annotations
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
-    QColorDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
+    QColorDialog, QFrame, QGroupBox, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
-from color_scheme import ColorScheme
+from color_scheme import ColorScheme, DEFAULT_CHANNEL_COLORS, DEFAULT_COLORS
 
 
 EDITABLE_ROLES = (
     ("TEXT", "Text"), ("LIGHT", "Surface"), ("DARK", "Background"),
     ("LINE", "Borders"), ("ACCENT", "Accent"), ("GRID", "Chart grid"),
 )
-DEFAULT_COLORS = {role: getattr(ColorScheme, role) for role, _ in EDITABLE_ROLES}
-DEFAULT_CHANNELS = tuple(ColorScheme.CHANNELS)
+DEFAULT_CHANNELS = DEFAULT_CHANNEL_COLORS
 
 
 class ColorRow(QWidget):
@@ -78,5 +77,5 @@ class ColorPanel(QWidget):
         for index, row in enumerate(self.channel_rows): row.set_color(ColorScheme.CHANNELS[index], emit=False)
 
     def reset(self):
-        for role, value in DEFAULT_COLORS.items(): self.rows[role].set_color(value)
+        for role in self.rows: self.rows[role].set_color(DEFAULT_COLORS[role])
         for index, value in enumerate(DEFAULT_CHANNELS): self.channel_rows[index].set_color(value)

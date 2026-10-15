@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ResHub — Resistance Acquisition Console</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/vendor/uPlot.min.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <header class="header">
+    <div>
+      <div class="eyebrow">USB INSTRUMENTATION / RESISTANCE</div>
+      <h1>ResHub Acquisition Console</h1>
+    </div>
+    <div class="eyebrow" id="badge">●  DISCONNECTED</div>
+  </header>
+
+  <main class="layout" id="layout">
+    <aside class="controls">
+      <section class="box">
+        <h2>Board</h2>
+        <div id="board-list" role="radiogroup" aria-label="Board model"></div>
+      </section>
+
+      <section class="box">
+        <h2>Device</h2>
+        <label for="port">USB port</label>
+        <div class="row">
+          <select id="port"></select>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+        <label for="baud">Baud</label>
+        <select id="baud">
+          <option>9600</option><option>19200</option><option>38400</option>
+          <option>57600</option><option>115200</option>
+        </select>
+        <button id="connect" class="primary" type="button">Connect</button>
+      </section>
+
+      <section class="box">
+        <h2>Acquisition</h2>
+        <label for="rate">Sample rate (Hz)</label>
+        <input id="rate" type="number" min="0.1" max="2000" step="any">
+        <label for="window">Time window (s)</label>
+        <input id="window" type="number" min="1" max="3600" step="1">
+        <fieldset>
+          <legend>Channels</legend>
+          <div id="channel-list" class="channels"></div>
+        </fieldset>
+        <div class="row">
+          <button id="start" class="primary" type="button">Start</button>
+          <button id="stop" class="danger" type="button" disabled>Stop</button>
+        </div>
+        <button id="save" type="button">Save settings</button>
+      </section>
+
+      <p id="note" class="muted"></p>
+    </aside>
+
+    <section class="center">
+      <div class="metrics" id="metrics"></div>
+      <div class="plot" id="plot" aria-label="Resistance plot"></div>
+      <pre class="log" id="log" aria-live="polite"></pre>
+    </section>
+
+    <button id="palette-toggle" class="edge" type="button" title="Hide color palette">▶</button>
+    <aside class="palette" id="palette">
+      <section class="box">
+        <h2>Interface palette</h2>
+        <div id="palette-colors"></div>
+      </section>
+      <section class="box">
+        <h2>Channel curves</h2>
+        <div id="palette-channels"></div>
+      </section>
+      <button id="palette-reset" type="button">Reset palette</button>
+    </aside>
+  </main>
+
+  <footer class="status">
+    <span id="status">Ready</span>
+    <span id="rates">Target 0.0 Hz   /   Actual 0.0 Hz</span>
+  </footer>
+
+  <script src="/static/vendor/uPlot.iife.min.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
