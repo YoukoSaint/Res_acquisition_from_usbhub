@@ -20,7 +20,7 @@ from protocol_Reshub import (
     StreamingAcquisitionLoop,
 )
 from settings_manager import load_settings, save_settings
-from units import GREEK_OMEGA, NAN_TEXT, format_resistance, to_ohms
+from units import GREEK_OMEGA, NAN_TEXT, OVERLOAD_TEXT, format_resistance, to_ohms
 
 
 log = logging.getLogger(__name__)
@@ -60,6 +60,10 @@ class MainWindow(QMainWindow):
         self.settings = load_settings()
         self.device = None
         self.worker = None
+        # channel index -> full-scale resistance in ohms, read from the device
+        # on connect; an empty map means every reading is shown as a number.
+        self.full_scales: dict[int, float] = {}
+        self.detected_model = ""
         self.bridge = Bridge()
         self.bridge.sample.connect(self._on_sample)
         self.bridge.batch.connect(self._on_batch)
@@ -331,7 +335,7 @@ class MainWindow(QMainWindow):
                     f"{profile.model}: device ceiling {profile.max_sample_rate_hz:g} Hz.\n"
                     "USB request rate is measured live."
                 )
-            if profile.experimental:
+            if profile.note:
                 note += f"\n{profile.note}"
             self.device_note.setText(note)
             saved = prefs.get("channels")
@@ -385,6 +389,8 @@ class MainWindow(QMainWindow):
             self.stop_acquisition()
             self.device.close()
             self.device = None
+            self.full_scales = {}
+            self.detected_model = ""
             self.connect_btn.setText("Connect")
             self.connection_badge.setText("●  DISCONNECTED")
             return
@@ -401,6 +407,10 @@ class MainWindow(QMainWindow):
                 self.device.validate_configuration(DEVICE_PROFILES[detected])
             else:
                 log.warning("Connected device model is not in the local profile list: %s", detected)
+            self.detected_model = detected
+            self.full_scales = self.device.query_channel_ranges()
+            if self.full_scales:
+                log.info("Readings that reach a channel's full scale will be shown as %s", OVERLOAD_TEXT)
             self.connect_btn.setText("Disconnect")
             self.connection_badge.setText("●  CONNECTED")
             self.status_label.setText(f"Connected: {detected} on {port}")
@@ -409,6 +419,8 @@ class MainWindow(QMainWindow):
             if self.device:
                 self.device.close()
             self.device = None
+            self.full_scales = {}
+            self.detected_model = ""
             self.connect_btn.setText("Connect")
             self.connection_badge.setText("●  DISCONNECTED")
             self._on_error(exc)
@@ -432,6 +444,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No channels", "Enable at least one channel.")
             return
         profile = self._profile()
+        if self.detected_model and self.detected_model != profile.model:
+            # Wrong channel count means every streamed frame is rejected.
+            log.warning(
+                "%s is connected but the %s profile is selected; frames may have the wrong "
+                "channel count", self.detected_model, profile.model,
+            )
         if profile.experimental:
             log.warning("%s profile is untested on hardware; verify readings against a reference resistor", profile.model)
         try:
@@ -491,7 +509,7 @@ class MainWindow(QMainWindow):
         )
         self.plot.append(sample.monotonic_s, values_ohms, self.window.value())
         for index, value in enumerate(values_ohms):
-            self.metric_labels[index].setText(format_resistance(value))
+            self.metric_labels[index].setText(format_resistance(value, self.full_scales.get(index)))
         actual = self.worker.actual_hz if self.worker else self.rate.value()
         self.rate_label.setText(f"Target {self.rate.value():.1f} Hz   /   Actual {actual:.1f} Hz")
 
@@ -504,7 +522,7 @@ class MainWindow(QMainWindow):
         )
         latest = samples[-1]
         for index, value in enumerate(latest.values):
-            self.metric_labels[index].setText(format_resistance(value))
+            self.metric_labels[index].setText(format_resistance(value, self.full_scales.get(index)))
         actual = self.worker.actual_hz if self.worker else 0.0
         count = self.worker.samples if self.worker else 0
         bad = getattr(self.worker, "bad_frames", 0) if self.worker else 0

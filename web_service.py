@@ -60,6 +60,21 @@ def validate_run(model: str, rate_hz: float, channels: Iterable[int]) -> tuple[D
     return profile, active
 
 
+def _warn_on_model_mismatch(detected: Optional[str], requested: str) -> None:
+    """Driving a board with another board's profile silently loses frames.
+
+    The channel count differs, so the firmware streams what *it* has enabled
+    while the parser expects the requested profile's width. Selecting a
+    sibling profile can still be deliberate, so this only warns.
+    """
+    if detected and detected != requested:
+        log.warning(
+            "Board %s is connected but %s is selected; frames may be parsed with the wrong "
+            "channel count — select %s unless you mean to use another profile",
+            detected, requested, detected,
+        )
+
+
 def _finite_or_none(value: float) -> Optional[float]:
     return value if math.isfinite(value) else None  # JSON has no NaN/Infinity
 
@@ -113,6 +128,8 @@ class AcquisitionService:
         self._running = False
         self._model: Optional[str] = None
         self._port: Optional[str] = None
+        self._detected: Optional[str] = None
+        self._full_scales: dict[int, float] = {}
         self._target_hz = 0.0
         self._origin = 0.0
         self._convert_units = False
@@ -176,6 +193,11 @@ class AcquisitionService:
         return {
             "type": "status", "running": self._running, "connected": self.connected,
             "demo": self.demo, "model": self._model, "port": self._port,
+            # The model the device reported, so the UI can select that board as
+            # soon as it sees "connected" — before the user can press Start.
+            "detected": self._detected,
+            # JSON object keys are strings; the browser indexes by channel number.
+            "full_scale_ohms": {str(channel): limit for channel, limit in self._full_scales.items()},
         }
 
     def _publish_state(self) -> None:
@@ -202,11 +224,13 @@ class AcquisitionService:
                     device.validate_configuration(DEVICE_PROFILES[detected])
                 else:
                     log.warning("Connected device model is not in the local profile list: %s", detected)
+                self._full_scales = await asyncio.to_thread(device.query_channel_ranges)
             except Exception as exc:
                 await asyncio.to_thread(device.close)
                 log.error("Connect failed on %s: %s", port, exc)
                 raise ServiceError(str(exc), 502) from exc
             self._device, self._port = device, port
+            self._detected = detected if detected in DEVICE_PROFILES else None
             audit_log.info("USER_ACTION | user=local-ui | action=connect | resource=%s | result=SUCCESS", port)
             self._publish_state()
             return detected
@@ -218,6 +242,8 @@ class AcquisitionService:
     async def _disconnect_locked(self) -> None:
         await self._stop_locked()
         device, self._device, self._port = self._device, None, None
+        self._detected = None
+        self._full_scales = {}
         if device is not None:
             await asyncio.to_thread(device.close)
         self._publish_state()
@@ -228,6 +254,7 @@ class AcquisitionService:
             if self._running:
                 raise ServiceError("acquisition is already running", 409)
             self._model, self._target_hz = model, rate_hz
+            _warn_on_model_mismatch(self._detected, model)
             self._origin = time.monotonic()
             self._convert_units = not profile.streaming
             if self.demo:

@@ -1,10 +1,13 @@
 import asyncio
+import logging
 import math
 
 import pytest
 
 from protocol_Reshub import DEVICE_PROFILES, Sample
-from web_service import AcquisitionService, ServiceError, batch_message, validate_run
+from web_service import (
+    AcquisitionService, ServiceError, _warn_on_model_mismatch, batch_message, validate_run,
+)
 
 
 def test_validate_run_accepts_valid_request():
@@ -51,7 +54,10 @@ def test_profiles_expose_expected_boards():
     assert list(DEVICE_PROFILES) == ["ER21C", "ER41C", "ER81C", "ERK1C", "ER21T", "ER41T"]
     assert DEVICE_PROFILES["ERK1C"].channels == 20
     assert DEVICE_PROFILES["ER21C"].experimental is False
-    assert all(DEVICE_PROFILES[m].experimental for m in ("ER41C", "ER81C", "ERK1C"))
+    # ER81C has been run on hardware, so it carries a measurement note instead.
+    assert DEVICE_PROFILES["ER81C"].experimental is False
+    assert "Measured on hardware" in DEVICE_PROFILES["ER81C"].note
+    assert all(DEVICE_PROFILES[m].experimental for m in ("ER41C", "ERK1C"))
 
 
 def _run(coro):
@@ -96,6 +102,30 @@ def test_slow_client_drops_oldest_messages_instead_of_blocking():
         assert newest["message"] == str(queue.maxsize + 49)
         await service.shutdown()
     _run(scenario())
+
+
+def test_state_message_carries_full_scale_limits_for_the_browser():
+    service = AcquisitionService(demo=True)
+    assert service.state_message()["full_scale_ohms"] == {}
+    assert service.state_message()["detected"] is None
+    service._full_scales = {0: 2_000_000.0}
+    service._detected = "ER81C"
+    # JSON object keys are strings, so the browser can index by channel number.
+    message = service.state_message()
+    assert message["full_scale_ohms"] == {"0": 2_000_000.0}
+    assert message["detected"] == "ER81C"
+
+
+def test_starting_another_boards_profile_on_a_detected_device_warns(caplog):
+    with caplog.at_level(logging.WARNING):
+        _warn_on_model_mismatch("ER81C", "ER21C")
+    assert "ER81C is connected" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _warn_on_model_mismatch("ER81C", "ER81C")
+        _warn_on_model_mismatch(None, "ER81C")     # nothing detected yet
+    assert caplog.text == ""
 
 
 def test_connect_is_refused_in_demo_mode():

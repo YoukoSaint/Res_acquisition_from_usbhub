@@ -13,12 +13,13 @@
   ];
   const HEX = /^#[0-9A-Fa-f]{6}$/;
   const NAN_TEXT = "— Ω";
+  const OVERLOAD_TEXT = "OL";          // reading reached the channel's full scale
 
   const $ = (id) => document.getElementById(id);
   const state = {
     boards: [], byModel: {}, settings: null, palette: null,
     model: null, running: false, connected: false, demo: false,
-    times: [], series: [], plot: null, ws: null,
+    times: [], series: [], plot: null, ws: null, fullScales: {},
   };
 
   /* ── helpers ───────────────────────────────────────────── */
@@ -54,8 +55,11 @@
   }
   const stamp = () => new Date().toTimeString().slice(0, 8);
 
-  function formatResistance(value) {
+  /* fullScale: the channel's upper limit in ohms, when the device reported one.
+     A reading at full scale means an open or out-of-range input, not a value. */
+  function formatResistance(value, fullScale) {
     if (value === null || value === undefined || !Number.isFinite(value)) return NAN_TEXT;
+    if (fullScale > 0 && Math.abs(value) >= fullScale) return OVERLOAD_TEXT;
     const magnitude = Math.abs(value);
     const fmt = (v) => Number(v.toPrecision(5)).toLocaleString("en-US", { maximumFractionDigits: 6 });
     if (magnitude >= 1e6) return `${fmt(value / 1e6)} MΩ`;
@@ -163,7 +167,7 @@
     let note = board.streaming
       ? `${model}: continuous USB streaming, maximum ${board.max_sample_rate_hz} Hz.\nAvailable rates: ${board.sample_rates.join(", ")} Hz.`
       : `${model}: device ceiling ${board.max_sample_rate_hz} Hz.\nUSB request rate is measured live.`;
-    if (board.experimental) note += `\n${board.note}`;
+    if (board.note) note += `\n${board.note}`;
     $("note").textContent = note;
 
     buildMetrics();
@@ -256,7 +260,7 @@
     }
     Object.keys(message.ch).forEach((key) => {
       const card = $(`metric-${key}`);
-      if (card) card.textContent = formatResistance(message.ch[key][rows - 1]);
+      if (card) card.textContent = formatResistance(message.ch[key][rows - 1], state.fullScales[key]);
     });
     queueRedraw();
   }
@@ -316,6 +320,16 @@
   function renderState(info) {
     state.running = !!info.running;
     state.connected = !!info.connected;
+    state.fullScales = info.full_scale_ohms || {};
+    // Adopt the detected board here, not in the connect fetch handler: the
+    // server publishes this state before that response is delivered, so the UI
+    // would otherwise say "connected" while still holding the old board and
+    // Start could drive the device with the wrong channel count.
+    if (state.connected && !state.running && state.byModel[info.detected] && info.detected !== state.model) {
+      rememberCurrentBoard();
+      selectBoard(info.detected);
+      scheduleSave();
+    }
     $("badge").textContent = info.demo ? "●  DEMO STREAM" : state.connected ? "●  CONNECTED" : "●  DISCONNECTED";
     $("connect").textContent = state.connected ? "Disconnect" : "Connect";
     $("connect").disabled = state.demo || state.running;
@@ -343,7 +357,8 @@
     try {
       if (state.connected) { await post("/api/disconnect"); return; }
       const result = await post("/api/connect", { port: $("port").value, baudrate: Number($("baud").value) });
-      if (result.model && result.model !== state.model && !state.running) { selectBoard(result.model); scheduleSave(); }
+      // The board switch itself rides on the status message (see renderState),
+      // which arrives before this response does.
       $("status").textContent = `Connected: ${result.detected} on ${$("port").value}`;
     } catch (error) { $("status").textContent = `Error: ${error.message}`; log(`${stamp()}  ERROR    ${error.message}`); }
   }

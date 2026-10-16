@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Callable, Iterable, Optional
 
+from units import parse_channel_ranges
+
 try:
     import serial
     from serial.tools import list_ports
@@ -60,6 +62,12 @@ _UNTESTED_C_SERIES = (
     "Taken from the communication manual and not yet exercised on hardware. "
     "Assumes the ER21C streaming framing and MΩ value scale."
 )
+# Measured on a real ER81C with all eight channels enabled at 115200 baud.
+_ER81C_MEASURED = (
+    "Measured on hardware: eight channels stream with no bad frames at the full "
+    "rate up to 200 Hz. The 500 Hz mode only reaches about 166 Hz because eight "
+    "channels exceed the 115200 baud link, so stay at or below 200 Hz."
+)
 
 # Boards that appear in the UI's board selector, in display order. ER21A (TTL
 # serial) and ER21B (Bluetooth only) are not USB virtual-COM devices and are
@@ -83,7 +91,7 @@ DEVICE_PROFILES = {
     "ER81C": DeviceProfile(
         "ER81C", channels=8, max_sample_rate_hz=500.0, streaming=True,
         sample_rate_modes=STREAM_MODES, value_scale_to_ohms=1_000_000.0,
-        series="C", supply_channel=8, experimental=True, note=_UNTESTED_C_SERIES,
+        series="C", supply_channel=8, note=_ER81C_MEASURED,
     ),
     "ERK1C": DeviceProfile(
         "ERK1C", channels=20, max_sample_rate_hz=500.0, streaming=True,
@@ -213,6 +221,9 @@ class SerialResHub:
         self._serial = None
         self._lock = threading.Lock()
         self.device_info = ""
+        # channel index -> full-scale resistance in ohms, filled by
+        # query_channel_ranges(); empty when the firmware does not report it.
+        self.channel_ranges: dict[int, float] = {}
 
     @staticmethod
     def available_ports() -> list[tuple[str, str]]:
@@ -243,6 +254,28 @@ class SerialResHub:
             raise ProtocolValueError("device information did not contain a model name")
         return match.group(1).upper()
 
+    def query_channel_ranges(self) -> dict[int, float]:
+        """Ask the device for each channel's range (`R`) and keep the limits.
+
+        Best effort: firmware that ignores `R`, or answers in a unit that is
+        not a resistance, simply leaves the limits unknown and the UIs show the
+        raw reading instead of ``OL``.
+        """
+        try:
+            payload = self.exchange("R")
+        except Exception as exc:
+            log.warning(
+                "[transport=serial][addr=%s] Channel range query failed: %s", self.port, exc
+            )
+            self.channel_ranges = {}
+            return self.channel_ranges
+        self.channel_ranges = parse_channel_ranges(payload.decode("gb18030", errors="replace"))
+        log.info(
+            "[transport=serial][addr=%s] Channel full-scale resistances (ohms): %s",
+            self.port, self.channel_ranges,
+        )
+        return self.channel_ranges
+
     def validate_configuration(self, profile: DeviceProfile) -> None:
         """Reject erased/invalid resistance calibration before acquisition."""
         if not profile.streaming or not self.device_info:
@@ -251,7 +284,8 @@ class SerialResHub:
         missing = []
         for channel in range(profile.channels):
             match = re.search(
-                rf"CH{channel}\s*->.*?Calib:\s*(-?\d+).*?Shunt:\s*(-?\d+)",
+                # ER21C reports "Calib/Shunt"; ER81C reports "Offset/Gain" for the same two values.
+                rf"CH{channel}\s*->.*?(?:Calib|Offset):\s*(-?\d+).*?(?:Shunt|Gain):\s*(-?\d+)",
                 self.device_info,
             )
             if not match:
@@ -273,6 +307,8 @@ class SerialResHub:
         if self._serial:
             self._serial.close()
             log.info("[transport=serial][addr=%s] Disconnected", self.port)
+        self.device_info = ""
+        self.channel_ranges = {}
 
     def exchange(self, text: str, quiet_s: float = 0.012) -> bytes:
         port = self._serial

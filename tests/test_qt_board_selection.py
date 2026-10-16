@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 
@@ -8,7 +9,8 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 import settings_manager  # noqa: E402
 from board_selector import BoardSelector  # noqa: E402
 from main_window import MainWindow  # noqa: E402
-from protocol_Reshub import DEVICE_PROFILES  # noqa: E402
+from protocol_Reshub import DEVICE_PROFILES, Sample  # noqa: E402
+from units import OVERLOAD_TEXT  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -65,6 +67,22 @@ def test_streaming_boards_snap_to_supported_rates(app, isolated_settings):
     window = MainWindow(demo=True)
     window.model.setCurrentText("ER41C")
     assert window.rate.value() in {2, 5, 10, 20, 50, 100, 200, 500}
+    window.close()
+
+
+def test_readings_at_full_scale_render_as_overload(app, isolated_settings):
+    window = MainWindow(demo=True)
+    window.model.setCurrentText("ER81C")
+    ohms = lambda *values: Sample(time.monotonic(), values, ("Ω",) * len(values))
+
+    window.full_scales = {0: 2_000_000.0}          # ER81C on a 0–2 MΩ range
+    window._on_sample(ohms(2_001_000.0, 1_033_000.0))
+    assert window.metric_labels[0].text() == OVERLOAD_TEXT
+    assert window.metric_labels[1].text() == "1.033 MΩ"
+
+    window.full_scales = {}                        # device reported no ranges
+    window._on_sample(ohms(2_001_000.0))
+    assert window.metric_labels[0].text() == "2.001 MΩ"
     window.close()
 
 
