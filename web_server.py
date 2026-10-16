@@ -6,11 +6,11 @@ import contextlib
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -103,6 +103,13 @@ class ConnectRequest(BaseModel):
     port: str = Field(min_length=1, max_length=128)
     baudrate: int = 115200
 
+    @field_validator("baudrate")
+    @classmethod
+    def _known_baud(cls, value):
+        if value not in settings_manager.BAUD_RATES:
+            raise ValueError(f"baudrate must be one of {settings_manager.BAUD_RATES}")
+        return value
+
 
 class StartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -112,28 +119,79 @@ class StartRequest(BaseModel):
 
 
 # ── same-origin guard ────────────────────────────────────────────
-# The server has no authentication. Without this check any web page the user
+# The server has no authentication. Without these checks any web page the user
 # has open could drive the instrument through localhost (cross-site requests
-# and cross-site WebSockets). Browsers always send Origin on those requests;
-# scripts such as curl do not, so they keep working.
+# and cross-site WebSockets). Two independent guards:
+#   * the Host header must name a local address, which stops a page on an
+#     attacker-controlled hostname that re-resolves to 127.0.0.1 (DNS
+#     rebinding): such a page looks same-origin to itself, because it sends
+#     both Origin and Host as its own domain;
+#   * an Origin header, when present, must name that same host, which stops
+#     ordinary cross-site requests from another site on the loopback name.
+# Browsers always send Origin on cross-site writes; scripts such as curl do
+# not, so they keep working. --allow-remote waives both.
+LOOPBACK_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+ANY_HOST = "*"
+DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
+def split_authority(value: str, default_port: Optional[int] = None) -> tuple:
+    """``host:port`` or a Host header -> ``(lower-cased host, port)``.
+
+    The port is kept: per RFC 6454 a different port is a different origin, so
+    another service on loopback must not be treated as this server.
+    """
+    text = (value or "").strip().lower()
+    if "@" in text:                                 # userinfo@host:port
+        text = text.rsplit("@", 1)[1]
+    if text.startswith("["):                        # [::1]:8000
+        host, _, rest = text[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+    elif text.count(":") == 1:                      # 127.0.0.1:8000
+        host, _, port = text.partition(":")
+    else:
+        host, port = text, ""
+    if not port:
+        return host, default_port
+    try:
+        return host, int(port)
+    except ValueError:
+        return host, None
+
+
+def host_name(value: str) -> str:
+    """Bare lower-cased hostname, without userinfo, brackets or port."""
+    return split_authority(value)[0]
+
+
 def is_same_origin(headers) -> bool:
     origin = headers.get("origin")
     if origin is None:
         return True
-    return urlparse(origin).netloc == headers.get("host")
-
-
-def require_same_origin(request: Request) -> None:
-    if not is_same_origin(request.headers):
-        raise HTTPException(status_code=403, detail="cross-origin request rejected")
+    parsed = urlparse(origin)
+    default = DEFAULT_PORTS.get(parsed.scheme.lower(), 80)
+    return (split_authority(parsed.netloc, default)
+            == split_authority(headers.get("host", ""), default))
 
 
 def _raise_http(error: ServiceError) -> None:
     raise HTTPException(status_code=error.status, detail=error.message)
 
 
-def create_app(demo: bool = False, settings_path: Optional[Path] = None) -> FastAPI:
+def create_app(demo: bool = False, settings_path: Optional[Path] = None,
+               allowed_hosts: Optional[Iterable[str]] = None) -> FastAPI:
     service = AcquisitionService(demo=demo)
+    allowed = LOOPBACK_HOST_NAMES if allowed_hosts is None else frozenset(allowed_hosts)
+
+    def host_is_allowed(headers) -> bool:
+        return ANY_HOST in allowed or host_name(headers.get("host", "")) in allowed
+
+    def guard(headers) -> bool:
+        return host_is_allowed(headers) and is_same_origin(headers)
+
+    def require_same_origin(request: Request) -> None:
+        if not guard(request.headers):
+            raise HTTPException(status_code=403, detail="cross-origin request rejected")
 
     def load() -> dict:
         return settings_manager.load_settings(settings_path)
@@ -159,6 +217,11 @@ def create_app(demo: bool = False, settings_path: Optional[Path] = None) -> Fast
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
+        # Every route, reads included: a page that reached us through a rebound
+        # hostname is same-origin with itself, so it could otherwise read the
+        # settings, the port list and the live state.
+        if not guard(request.headers):
+            return PlainTextResponse("cross-origin request rejected", status_code=403)
         response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
@@ -234,7 +297,10 @@ def create_app(demo: bool = False, settings_path: Optional[Path] = None) -> Fast
 
     @app.post("/api/disconnect", dependencies=[Depends(require_same_origin)])
     async def disconnect():
-        await service.disconnect()
+        try:
+            await service.disconnect()
+        except ServiceError as error:
+            _raise_http(error)
         return {"connected": False}
 
     @app.post("/api/start", dependencies=[Depends(require_same_origin)])
@@ -247,12 +313,15 @@ def create_app(demo: bool = False, settings_path: Optional[Path] = None) -> Fast
 
     @app.post("/api/stop", dependencies=[Depends(require_same_origin)])
     async def stop():
-        await service.stop()
+        try:
+            await service.stop()
+        except ServiceError as error:
+            _raise_http(error)
         return {"running": False}
 
     @app.websocket("/ws")
     async def stream(websocket: WebSocket):
-        if not is_same_origin(websocket.headers):
+        if not guard(websocket.headers):
             await websocket.close(code=WS_POLICY_VIOLATION)
             return
         await websocket.accept()
@@ -262,13 +331,18 @@ def create_app(demo: bool = False, settings_path: Optional[Path] = None) -> Fast
             try:
                 while True:
                     await websocket.send_json(await queue.get())
-            except Exception:
-                return  # client went away; the receive loop below ends too
+            except Exception as exc:
+                # Usually the client went away; anything else must not leave the
+                # socket open and silent while the UI waits for data.
+                log.debug("WebSocket sender stopped: %s", exc)
 
         sender = asyncio.create_task(pump())
         try:
             while True:
-                await websocket.receive_text()   # content is ignored; this detects disconnects
+                # Any frame keeps the connection alive; only its arrival matters.
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
         except WebSocketDisconnect:
             pass
         finally:

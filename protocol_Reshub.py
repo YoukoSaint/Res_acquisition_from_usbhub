@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Callable, Iterable, Optional
 
-from units import parse_channel_ranges
+from units import to_ohms, parse_channel_ranges
 
 try:
     import serial
@@ -26,8 +26,9 @@ except ImportError:  # pragma: no cover - documented optional runtime dependency
 log = logging.getLogger(__name__)
 wire_log = logging.getLogger("transport.serial")
 
-NO_TERMINATOR = b""
 MAX_FRAME_BUFFER_BYTES = 64 * 1024  # a stream that never sends CRLF must not grow without bound
+FIRST_FRAME_TIMEOUT_S = 3.0         # a board that never starts streaming is broken, not slow
+STALL_TIMEOUT_S = 2.0               # the slowest rate (2 Hz) sends a frame every 0.5 s
 VALUE_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([^\d\s]*)\s*$")
 
 
@@ -190,7 +191,9 @@ def parse_analog_sample(payload: bytes | str, expected_channels: Optional[int] =
         if not match:
             raise ProtocolValueError(f"invalid analog value: {field!r}")
         values.append(float(match.group(1)))
-        units.append(match.group(2) or "Ω")
+        # Empty when the field carried no prefix; a caller that knows the board
+        # then applies the documented scale instead of guessing a prefix.
+        units.append(match.group(2))
     return Sample(time.monotonic(), tuple(values), tuple(units))
 
 
@@ -262,7 +265,10 @@ class SerialResHub:
         raw reading instead of ``OL``.
         """
         try:
-            payload = self.exchange("R")
+            # One line per channel (nine on an ER81C), so this is the same
+            # multi-packet case as `I`: a short quiet window can cut the answer
+            # off mid-list and silently drop the limits of the later channels.
+            payload = self.exchange("R", quiet_s=0.05)
         except Exception as exc:
             log.warning(
                 "[transport=serial][addr=%s] Channel range query failed: %s", self.port, exc
@@ -430,6 +436,16 @@ class AcquisitionLoop(threading.Thread):
     def stop(self) -> None:
         self._stop_event.set()
 
+    def _acquire_once(self, active_channels: int) -> Sample:
+        try:
+            return self.device.acquire_once(active_channels)
+        except ProtocolValueError as exc:
+            raise ProtocolValueError(
+                f"{exc} — the answer does not match the {active_channels} enabled "
+                f"channel(s); T-series firmware streams every channel it has, so enable "
+                f"all of them"
+            ) from exc
+
     @property
     def actual_hz(self) -> float:
         elapsed = time.monotonic() - self.started_at
@@ -437,6 +453,11 @@ class AcquisitionLoop(threading.Thread):
 
     def run(self) -> None:
         self.started_at = time.monotonic()
+        if self.target_hz <= 0:
+            # Nothing downstream guards this, and a ZeroDivisionError raised here
+            # would kill the thread without ever reaching on_error.
+            self.on_error(ProtocolValueError("sample rate must be greater than zero"))
+            return
         period = 1.0 / self.target_hz
         log.info(
             "Acquisition started (target=%.1f Hz, period=%.3f ms, channels=%d)",
@@ -446,7 +467,7 @@ class AcquisitionLoop(threading.Thread):
             while not self._stop_event.is_set():
                 tick = time.monotonic()
                 try:
-                    compact = self.device.acquire_once(len(self.active_channels))
+                    compact = self._acquire_once(len(self.active_channels))
                     width = max(self.active_channels, default=-1) + 1
                     values = [float("nan")] * width
                     units = ["Ω"] * width
@@ -559,12 +580,23 @@ class StreamingAcquisitionLoop(threading.Thread):
                         if not self.first_frame_at:
                             self.first_frame_at = received_at
                         self.last_frame_at = received_at
-                        timestamp = self.first_frame_at + self.samples / self.target_hz
+                        # Timestamp each frame with its real arrival time. Spacing the
+                        # plot by 1/target_hz would compress the axis whenever the board
+                        # cannot reach the requested rate (an ER81C at the 500 Hz setting
+                        # delivers ~166 Hz, which would read as a 3x fast time axis).
+                        timestamp = received_at
                         width = max(self.active_channels, default=-1) + 1
                         values = [float("nan")] * width
                         units = ["Ω"] * width
                         for source, channel in enumerate(self.active_channels):
-                            values[channel] = compact.values[source] * self.profile.value_scale_to_ohms
+                            raw_value = compact.values[source]
+                            prefix = compact.units[source]
+                            # An explicit prefix is authoritative; a bare number
+                            # is in the board's documented scale (MΩ for ERxxC).
+                            values[channel] = (
+                                to_ohms(raw_value, prefix) if prefix
+                                else raw_value * self.profile.value_scale_to_ohms
+                            )
                         batch.append(Sample(timestamp, tuple(values), tuple(units)))
                         self.samples += 1
 
@@ -573,8 +605,20 @@ class StreamingAcquisitionLoop(threading.Thread):
                         self.on_batch(tuple(batch))
                         batch.clear()
                         last_emit = now
-                    if not self.first_frame_at and now - self.started_at > 3.0:
-                        raise TimeoutError(f"no streaming data from {self.device.port} after 3 seconds")
+                    if not self.first_frame_at and now - self.started_at > FIRST_FRAME_TIMEOUT_S:
+                        raise TimeoutError(
+                            f"no streaming data from {self.device.port} after "
+                            f"{FIRST_FRAME_TIMEOUT_S:g} seconds"
+                            + (f" ({self.bad_frames:,} malformed frames discarded — check the "
+                               f"selected board's channel count)" if self.bad_frames else "")
+                        )
+                    if self.first_frame_at and now - self.last_frame_at > STALL_TIMEOUT_S:
+                        # Without this the UI keeps showing the last reading, the
+                        # achieved rate and the sample count as if still live.
+                        raise TimeoutError(
+                            f"streaming from {self.device.port} stopped: no frame for "
+                            f"{STALL_TIMEOUT_S:g} seconds ({self.samples:,} samples received)"
+                        )
                     if (
                         not self.first_frame_at
                         and not saw_stream_activity

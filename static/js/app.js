@@ -20,6 +20,8 @@
     boards: [], byModel: {}, settings: null, palette: null,
     model: null, running: false, connected: false, demo: false,
     times: [], series: [], plot: null, ws: null, fullScales: {},
+    detected: null,       // the board the server last reported, followed once
+    boardPinned: false,   // the user picked a board on this page; leave it alone
   };
 
   /* ── helpers ───────────────────────────────────────────── */
@@ -81,20 +83,26 @@
     prefs[state.model] = { sample_rate_hz: currentRate(), channels: activeChannels() };
   }
 
-  async function saveSettings() {
-    clearTimeout(saveTimer);
-    if (!state.model) return;
-    rememberCurrentBoard();
-    const patch = {
+  function settingsPatch() {
+    return {
       model: state.model,
       baudrate: Number($("baud").value),
       sample_rate_hz: currentRate(),
       window_seconds: Number($("window").value),
       palette_visible: !$("layout").classList.contains("palette-hidden"),
-      board_prefs: { [state.model]: state.settings.board_prefs[state.model] },
+      // The whole map, not just the current board: the server merges it per
+      // model, and sending only one entry would drop the board the user just
+      // left (its new rate/channels would live in memory until the next save).
+      board_prefs: state.settings.board_prefs || {},
     };
+  }
+
+  async function saveSettings() {
+    clearTimeout(saveTimer);
+    if (!state.model) return;
+    rememberCurrentBoard();
     try {
-      await post("/api/settings", patch);
+      await post("/api/settings", settingsPatch());
     } catch (error) {
       log(`${stamp()}  ERROR    Save failed: ${error.message}`);
     }
@@ -134,6 +142,7 @@
   function onBoardPicked(model, box) {
     if (state.running) { box.checked = model === state.model; return; }
     if (model === state.model) { box.checked = true; return; }  // exactly one board stays selected
+    state.boardPinned = true;   // an explicit choice outranks the connected board
     rememberCurrentBoard();
     selectBoard(model);
     scheduleSave();
@@ -226,7 +235,11 @@
       }))),
       legend: { live: false },
     };
-    state.plot = new uPlot(options, [[]].concat(state.series), box);
+    // Built with the data already in hand: uPlot takes the point count from the
+    // x array, so [[]] would draw nothing until the next redraw — which is why
+    // a palette change during a run used to blank the curves.
+    state.plot = new uPlot(options, [state.times].concat(state.series), box);
+    redraw();
   }
 
   function redraw() {
@@ -258,10 +271,18 @@
       state.times.splice(0, overflow);
       state.series.forEach((column) => column.splice(0, overflow));
     }
-    Object.keys(message.ch).forEach((key) => {
-      const card = $(`metric-${key}`);
-      if (card) card.textContent = formatResistance(message.ch[key][rows - 1], state.fullScales[key]);
-    });
+    // Every card, not just the keys present: the server omits a column whose
+    // samples are all non-finite, and a card left untouched would keep showing
+    // the last good reading as if the channel were still measuring.
+    const board = state.byModel[state.model];
+    for (let index = 0; index < (board ? board.channels : 0); index += 1) {
+      const card = $(`metric-${index}`);
+      if (!card) continue;
+      const column = message.ch[String(index)];
+      card.textContent = column
+        ? formatResistance(column[rows - 1], state.fullScales[index])
+        : NAN_TEXT;
+    }
     queueRedraw();
   }
 
@@ -287,14 +308,45 @@
   }
 
   let paletteTimer = null;
+  let palettePatch = null;
+  let paletteEpoch = 0;          // bumped by every palette action
+  let paletteInFlight = null;    // the save currently on the wire, if any
+
+  /* Patches are merged, not replaced: editing a role colour and a channel colour
+     within the debounce window must save both, and a reset must not be undone by
+     a patch that was already queued. */
   function pushPalette(patch) {
+    const merged = Object.assign({}, palettePatch);
+    if (patch.colors) merged.colors = Object.assign({}, merged.colors, patch.colors);
+    if (patch.channel_colors) merged.channel_colors = patch.channel_colors;
+    palettePatch = merged;
+    paletteEpoch += 1;
     clearTimeout(paletteTimer);
-    paletteTimer = setTimeout(async () => {
-      try {
-        const result = await post("/api/settings", patch);
-        applyPalette(result.palette);
-      } catch (error) { log(`${stamp()}  ERROR    Palette save failed: ${error.message}`); }
-    }, SAVE_DELAY_MS);
+    paletteTimer = setTimeout(flushPalette, SAVE_DELAY_MS);
+  }
+
+  function takePalettePatch() {
+    const patch = palettePatch;
+    palettePatch = null;
+    clearTimeout(paletteTimer);
+    return patch;
+  }
+
+  async function flushPalette() {
+    const patch = takePalettePatch();
+    if (!patch) return;
+    const epoch = paletteEpoch;
+    const request = post("/api/settings", patch);
+    // Kept for the reset handler, which must write after this request lands.
+    // Never rejects, so awaiting it cannot raise.
+    paletteInFlight = request.catch(() => {});
+    try {
+      const response = await request;
+      // Something newer happened while this was on the wire (a colour edit or a
+      // reset): applying this reply would put the old palette back on screen.
+      if (epoch === paletteEpoch) applyPalette(response.palette);
+    } catch (error) { log(`${stamp()}  ERROR    Palette save failed: ${error.message}`); }
+    finally { paletteInFlight = null; }
   }
 
   function buildPaletteEditor() {
@@ -321,13 +373,24 @@
     state.running = !!info.running;
     state.connected = !!info.connected;
     state.fullScales = info.full_scale_ohms || {};
-    // Adopt the detected board here, not in the connect fetch handler: the
-    // server publishes this state before that response is delivered, so the UI
-    // would otherwise say "connected" while still holding the old board and
-    // Start could drive the device with the wrong channel count.
-    if (state.connected && !state.running && state.byModel[info.detected] && info.detected !== state.model) {
+    // Follow the board the server is driving, not the one this page has saved:
+    // the server publishes its state before the connect response is delivered,
+    // so without this the UI would say "connected" while still holding the old
+    // board. Two guards keep that from going too far — a device that reports the
+    // same board again is not news, so a deliberate switch on this page stands,
+    // and a run in progress follows the board that is actually streaming.
+    const detected = state.byModel[info.detected] ? info.detected : null;
+    if (!state.connected) {
+      state.detected = null;
+      state.boardPinned = false;
+    } else if (detected && detected !== state.detected) {
+      state.detected = detected;
+      state.boardPinned = false;
+    }
+    const target = state.running && state.byModel[info.model] ? info.model : state.detected;
+    if (state.connected && !state.boardPinned && state.byModel[target] && target !== state.model) {
       rememberCurrentBoard();
-      selectBoard(info.detected);
+      selectBoard(target);
       scheduleSave();
     }
     $("badge").textContent = info.demo ? "●  DEMO STREAM" : state.connected ? "●  CONNECTED" : "●  DISCONNECTED";
@@ -353,7 +416,16 @@
     } catch (error) { log(`${stamp()}  ERROR    ${error.message}`); }
   }
 
+  // Connect and Start are slow requests (the server configures the device). The
+  // buttons are only disabled when the status message comes back, so a second
+  // click used to send a second request: Start answered 409 "already running",
+  // which then sat in the status bar for the whole run, and a second Connect
+  // closed and reopened the port under the first one.
+  let requestInFlight = false;
+
   async function onConnect() {
+    if (requestInFlight) return;
+    requestInFlight = true;
     try {
       if (state.connected) { await post("/api/disconnect"); return; }
       const result = await post("/api/connect", { port: $("port").value, baudrate: Number($("baud").value) });
@@ -361,15 +433,19 @@
       // which arrives before this response does.
       $("status").textContent = `Connected: ${result.detected} on ${$("port").value}`;
     } catch (error) { $("status").textContent = `Error: ${error.message}`; log(`${stamp()}  ERROR    ${error.message}`); }
+    finally { requestInFlight = false; }
   }
 
   async function onStart() {
+    if (requestInFlight) return;
     const channels = activeChannels();
     if (!channels.length) { $("status").textContent = "Enable at least one channel."; return; }
+    requestInFlight = true;
     try {
       await saveSettings();
       await post("/api/start", { model: state.model, sample_rate_hz: currentRate(), channels });
     } catch (error) { $("status").textContent = `Error: ${error.message}`; log(`${stamp()}  ERROR    ${error.message}`); }
+    finally { requestInFlight = false; }
   }
 
   async function onStop() {
@@ -383,7 +459,9 @@
     const socket = new WebSocket(`${scheme}://${location.host}/ws`);
     state.ws = socket;
     socket.onmessage = (event) => {
-      const message = JSON.parse(event.data);
+      let message;
+      try { message = JSON.parse(event.data); }
+      catch (error) { log(`${stamp()}  ERROR    Ignored a malformed server message`); return; }
       switch (message.type) {
         case "batch": onBatch(message); break;
         case "status": renderState(message); break;
@@ -397,6 +475,28 @@
       }
     };
     socket.onclose = () => setTimeout(connectSocket, RECONNECT_MS);
+  }
+
+  /* Leaving the page cancels the debounce timers, so whatever is still pending
+     is sent with keepalive: a change made in the last 400 ms would be lost. */
+  function flushPendingSaves() {
+    const palette = takePalettePatch();
+    if (palette) keepalivePost("/api/settings", palette);
+    if (!state.model) return;
+    clearTimeout(saveTimer);
+    rememberCurrentBoard();
+    keepalivePost("/api/settings", settingsPatch());
+  }
+
+  function keepalivePost(path, payload) {
+    try {
+      fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }).catch(() => {});
+    } catch (_) { /* the page is going away; nothing useful left to do */ }
   }
 
   function togglePalette() {
@@ -434,8 +534,13 @@
     $("save").addEventListener("click", () => { saveSettings(); $("status").textContent = "Settings saved — click Start to apply and acquire"; });
     $("palette-toggle").addEventListener("click", togglePalette);
     $("palette-reset").addEventListener("click", async () => {
-      try { applyPalette(await post("/api/palette/reset")); buildPaletteEditor(); }
-      catch (error) { log(`${stamp()}  ERROR    ${error.message}`); }
+      takePalettePatch();   // a queued edit would otherwise be merged back in after the reset
+      paletteEpoch += 1;    // and an in-flight save must not restore the old colours
+      try {
+        if (paletteInFlight) await paletteInFlight;   // write the reset last, so it wins
+        applyPalette(await post("/api/palette/reset"));
+        buildPaletteEditor();
+      } catch (error) { log(`${stamp()}  ERROR    ${error.message}`); }
     });
     $("rate").addEventListener("change", () => {
       const board = state.byModel[state.model];
@@ -450,12 +555,7 @@
     window.addEventListener("resize", () => {
       if (state.plot) state.plot.setSize({ width: Math.max(300, $("plot").clientWidth), height: Math.max(220, $("plot").clientHeight) });
     });
-    window.addEventListener("beforeunload", () => {
-      if (state.model) {
-        rememberCurrentBoard();
-        navigator.sendBeacon && void 0;  // settings are autosaved on every change; nothing to flush
-      }
-    });
+    window.addEventListener("beforeunload", flushPendingSaves);
     connectSocket();
   }
 

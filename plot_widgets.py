@@ -57,7 +57,7 @@ class ResistancePlot(QWidget):
         if not samples:
             return
         for monotonic_s, values in samples:
-            elapsed = monotonic_s - self._origin
+            elapsed = max(0.0, monotonic_s - self._origin)   # a straggler after clear() would be negative
             self._times.append(elapsed)
             for index in range(MAX_CHANNELS):
                 # Pad short rows so every channel deque stays aligned with the time axis.

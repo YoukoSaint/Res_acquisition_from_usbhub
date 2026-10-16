@@ -74,17 +74,22 @@ def run_qt(args: argparse.Namespace) -> int:
 def run_web(args: argparse.Namespace) -> int:
     import uvicorn
 
-    from web_server import create_app
+    from web_server import ANY_HOST, create_app
 
     log = logging.getLogger(__name__)
-    url_host = "localhost" if args.host in LOOPBACK_HOSTS else args.host
+    loopback = args.host in LOOPBACK_HOSTS
+    url_host = "localhost" if loopback else args.host
     url = f"http://{url_host}:{args.port}/"
-    if args.host not in LOOPBACK_HOSTS:
+    if not loopback:
         log.warning("Web UI is reachable from the network on %s:%d WITHOUT authentication", args.host, args.port)
     log.info("Application started (ui=web, demo=%s, url=%s)", args.demo, url)
     if not args.no_browser:
         threading.Timer(BROWSER_DELAY_S, webbrowser.open, args=(url,)).start()
-    uvicorn.run(create_app(demo=args.demo), host=args.host, port=args.port, log_config=None)
+    # A remote bind is reached under a name we cannot predict, so the local-host
+    # guard is waived there; a loopback bind keeps it.
+    allowed_hosts = None if loopback else {ANY_HOST}
+    uvicorn.run(create_app(demo=args.demo, allowed_hosts=allowed_hosts),
+                host=args.host, port=args.port, log_config=None)
     return 0
 
 

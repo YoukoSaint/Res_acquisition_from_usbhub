@@ -19,7 +19,7 @@ python main.py --demo
 python main.py --ui web --demo
 ```
 
-Web options: `--host`, `--port`, `--no-browser`. The web UI has **no authentication** and can drive the instrument, so it binds to `127.0.0.1` by default and refuses any other `--host` unless you also pass `--allow-remote`. Write requests and the WebSocket additionally reject cross-origin browsers, so a web page you happen to have open cannot talk to the instrument.
+Web options: `--host`, `--port`, `--no-browser`. The web UI has **no authentication** and can drive the instrument, so it binds to `127.0.0.1` by default and refuses any other `--host` unless you also pass `--allow-remote`. Every request must then arrive on a `localhost` / `127.0.0.1` / `[::1]` name with a matching origin: a page you happen to have open cannot reach the instrument, and neither can a hostile page whose hostname re-resolves to 127.0.0.1 (DNS rebinding). `--allow-remote` waives the local-name rule for the network bind you asked for; the origin rule still applies.
 
 Both UIs share the same `settings.json` (next to `main.py`) and the same acquisition code (`protocol_Reshub.py`).
 
@@ -42,6 +42,10 @@ The **Board** box lists every supported board as a check box. Exactly one board 
 | ER41T | 4 | 2 kHz | USB COM | request/response |
 
 The untested C-series profiles come from the communication manual and assume the same framing, `M=8..15` rate modes and MΩ value scale as ER21C. They are marked "untested" in both UIs and log a warning on Start; check readings against a reference resistor before relying on them. ER21A (TTL serial) and ER21B (Bluetooth only) are not USB virtual-COM devices and are not listed.
+
+The plot's time axis uses each frame's real arrival time, so a board that cannot reach the requested rate (166 Hz at the 500 Hz setting, above) shows the true sample spacing instead of a time axis that runs ~3x fast.
+
+A stream that never produces a first frame within 3 s, or that goes silent for 2 s while the plot still shows the last reading, aborts the acquisition with the cause in the status bar instead of leaving a frozen "live" display. The message names the discarded-frame count when every frame was malformed, since a channel count that does not match the firmware is the usual reason.
 
 Measured on a real ER81C with all eight channels enabled at 115200 baud: 50, 100 and 200 Hz all reach 100 % of the target rate with no bad frames, while the 500 Hz setting only delivers about 166 Hz. Eight channels of `F=U` text exceed the link, so **stay at or below 200 Hz** on an 8-channel board; fewer channels may do better. The achieved rate shown in the status bar is the reliable figure.
 

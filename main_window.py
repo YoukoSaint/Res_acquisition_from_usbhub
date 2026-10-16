@@ -19,7 +19,7 @@ from protocol_Reshub import (
     AcquisitionLoop, DEVICE_PROFILES, MAX_CHANNELS, Sample, SerialResHub,
     StreamingAcquisitionLoop,
 )
-from settings_manager import load_settings, save_settings
+from settings_manager import SETTINGS_PATH, load_settings, save_settings
 from units import GREEK_OMEGA, NAN_TEXT, OVERLOAD_TEXT, format_resistance, to_ohms
 
 
@@ -28,6 +28,7 @@ audit_log = logging.getLogger("audit.user")
 
 CHANNEL_COLUMNS = 4     # check boxes per row in the Acquisition box
 METRIC_COLUMNS = 4      # metric cards per row above the plot
+WORKER_JOIN_TIMEOUT_S = 2.0   # how long a stopping acquisition thread may take
 
 
 class Bridge(QObject):
@@ -50,7 +51,12 @@ class QtLogHandler(logging.Handler):
         self._emit_line = emit_line
 
     def emit(self, record):
-        self._emit_line(self.format(record))
+        try:
+            self._emit_line(self.format(record))
+        except Exception:
+            # Never let logging break the caller: this handler is invoked from
+            # worker threads, where a raise looks like an acquisition failure.
+            self.handleError(record)
 
 
 class MainWindow(QMainWindow):
@@ -163,9 +169,9 @@ class MainWindow(QMainWindow):
         self.rate.setRange(0.1, 2000)
         self.rate.setDecimals(1)
         self.rate.setSuffix(" Hz")
-        self.window = QDoubleSpinBox()
-        self.window.setRange(1, 3600)
-        self.window.setSuffix(" s")
+        self.window_spin = QDoubleSpinBox()
+        self.window_spin.setRange(1, 3600)
+        self.window_spin.setSuffix(" s")
         self.channel_checks = [QCheckBox(f"CH{i}") for i in range(MAX_CHANNELS)]
         channel_grid = QGridLayout()
         for i, checkbox in enumerate(self.channel_checks):
@@ -181,7 +187,7 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.start_btn)
         actions.addWidget(self.stop_btn)
         af.addRow("Sample rate", self.rate)
-        af.addRow("Time window", self.window)
+        af.addRow("Time window", self.window_spin)
         af.addRow("Channels", channel_grid)
         af.addRow(self.apply_btn)
         af.addRow(actions)
@@ -252,7 +258,7 @@ class MainWindow(QMainWindow):
             self._current_model = None
             self.baud.setCurrentText(str(self.settings["baudrate"]))
             self.rate.setValue(self.settings["sample_rate_hz"])
-            self.window.setValue(self.settings["window_seconds"])
+            self.window_spin.setValue(self.settings["window_seconds"])
             for role, value in self.settings.get("colors", {}).items():
                 ColorScheme.set_color(role, value)
             for index, value in enumerate(self.settings.get("channel_colors", [])):
@@ -386,7 +392,8 @@ class MainWindow(QMainWindow):
         if self.demo:
             return
         if self.device and self.device.is_open:
-            self.stop_acquisition()
+            if not self.stop_acquisition():
+                return                      # do not close the port under a live worker
             self.device.close()
             self.device = None
             self.full_scales = {}
@@ -451,7 +458,10 @@ class MainWindow(QMainWindow):
                 "channel count", self.detected_model, profile.model,
             )
         if profile.experimental:
-            log.warning("%s profile is untested on hardware; verify readings against a reference resistor", profile.model)
+            log.warning(
+                "%s profile is untested on hardware; verify readings against a reference resistor",
+                profile.model,
+            )
         try:
             self.device.configure(profile, self.rate.value(), active)
         except Exception as exc:
@@ -477,17 +487,26 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(True)
         self.status_label.setText("Acquiring")
 
-    def stop_acquisition(self):
+    def stop_acquisition(self) -> bool:
+        """Stop the worker; False when it would not stop and the port must stay open."""
         if self.demo:
             self._demo_timer.stop()
-        if self.worker:
-            self.worker.stop()
-            self.worker.join(timeout=2.0)
-            self.worker = None
+        worker, self.worker = self.worker, None
+        if worker is not None:
+            worker.stop()
+            worker.join(timeout=WORKER_JOIN_TIMEOUT_S)
+            if worker.is_alive():
+                # Keep it assigned: closing the port under a live reader wedges
+                # the driver, and a second loop would fight it for the device lock.
+                self.worker = worker
+                log.error("Acquisition thread did not stop within %.1f s", WORKER_JOIN_TIMEOUT_S)
+                self.status_label.setText("Acquisition thread did not stop — restart the application")
+                return False
         self._set_acquisition_controls(True)
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.status_label.setText("Stopped")
+        return True
 
     def _set_acquisition_controls(self, enabled: bool):
         for widget in (self.port, self.refresh_btn, self.model, self.baud, self.connect_btn, self.rate, self.apply_btn):
@@ -507,7 +526,7 @@ class MainWindow(QMainWindow):
             to_ohms(value, sample.units[index] if index < len(sample.units) else GREEK_OMEGA)
             for index, value in enumerate(sample.values)
         )
-        self.plot.append(sample.monotonic_s, values_ohms, self.window.value())
+        self.plot.append(sample.monotonic_s, values_ohms, self.window_spin.value())
         for index, value in enumerate(values_ohms):
             self.metric_labels[index].setText(format_resistance(value, self.full_scales.get(index)))
         actual = self.worker.actual_hz if self.worker else self.rate.value()
@@ -518,7 +537,7 @@ class MainWindow(QMainWindow):
             return
         self.plot.append_batch(
             tuple((sample.monotonic_s, sample.values) for sample in samples),
-            self.window.value(),
+            self.window_spin.value(),
         )
         latest = samples[-1]
         for index, value in enumerate(latest.values):
@@ -533,8 +552,10 @@ class MainWindow(QMainWindow):
 
     def _on_error(self, exc):
         log.error("Acquisition operation failed: %s", exc)
-        self.stop_acquisition()
-        self.status_label.setText(f"Error: {exc}")
+        if self.stop_acquisition():
+            self.status_label.setText(f"Error: {exc}")
+        # When the thread refused to stop, stop_acquisition() has already put the
+        # actionable "restart the application" message on screen; keep it.
 
     def _start_demo(self):
         self.connection_badge.setText("●  DEMO STREAM")
@@ -560,16 +581,27 @@ class MainWindow(QMainWindow):
         self._remember_board_prefs(self.model.currentText())
         self.settings.update(
             model=self.model.currentText(), baudrate=int(self.baud.currentText()),
-            sample_rate_hz=self.rate.value(), window_seconds=self.window.value(),
+            sample_rate_hz=self.rate.value(), window_seconds=self.window_spin.value(),
             colors={role: getattr(ColorScheme, role) for role in ("TEXT", "LIGHT", "DARK", "LINE", "ACCENT", "GRID")},
             channel_colors=list(ColorScheme.CHANNELS), palette_visible=self._palette_visible,
         )
-        save_settings(self.settings)
+        try:
+            save_settings(self.settings)
+        except OSError as exc:
+            # An exception that reaches the Qt event loop aborts the process, and
+            # this runs from seven different slots, so it must not escape here.
+            log.error("Could not save settings to %s: %s", SETTINGS_PATH, exc)
+            self.status_label.setText(f"Settings not saved: {exc}")
 
     def closeEvent(self, event):
-        self.stop_acquisition()
+        # Same rule as the disconnect path: never close the port under a reader
+        # that is still running, it wedges the USB-serial driver.
+        stopped = self.stop_acquisition()
         if self.device:
-            self.device.close()
+            if stopped:
+                self.device.close()
+            else:
+                log.error("Not closing %s: the acquisition thread is still running", self.device.port)
         if self._log_handler is not None:
             logging.getLogger().removeHandler(self._log_handler)
             self._log_handler = None

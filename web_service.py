@@ -125,6 +125,7 @@ class AcquisitionService:
         self._worker: Any = None
         self._demo_task: Optional[asyncio.Task] = None
         self._stats_task: Optional[asyncio.Task] = None
+        self._tasks: set[asyncio.Task] = set()   # internal stop tasks, kept from the GC
         self._running = False
         self._model: Optional[str] = None
         self._port: Optional[str] = None
@@ -305,7 +306,16 @@ class AcquisitionService:
     def _on_worker_error(self, exc: Exception) -> None:
         log.error("Acquisition operation failed: %s", exc)
         self.publish({"type": "error", "message": str(exc)})
-        asyncio.ensure_future(self.stop())
+        task = asyncio.ensure_future(self._stop_quietly())
+        self._tasks.add(task)                       # keep a strong reference: GC would kill it
+        task.add_done_callback(self._tasks.discard)
+
+    async def _stop_quietly(self) -> None:
+        """Stop from a worker callback, where a failure has nowhere to go."""
+        try:
+            await self.stop()
+        except Exception:
+            log.exception("Could not stop after a worker error")
 
     async def stop(self) -> None:
         async with self._guard:
@@ -316,6 +326,12 @@ class AcquisitionService:
         if worker is not None:
             worker.stop()
             await asyncio.to_thread(worker.join, JOIN_TIMEOUT_S)
+            if worker.is_alive():
+                # Closing the port under a live reader wedges the driver and
+                # deadlocks the next start on the device lock, so leave both the
+                # worker and the port alone and let the caller report the stall.
+                self._worker = worker
+                raise ServiceError("acquisition thread did not stop; the serial port is still busy", 503)
         task, self._demo_task = self._demo_task, None
         if task is not None:
             task.cancel()
@@ -344,12 +360,21 @@ class AcquisitionService:
             if not self._running:
                 continue
             worker = self._worker
+            if worker is not None and not worker.is_alive():
+                # The thread ended without reporting an error: without this the
+                # UI would keep saying "Acquiring" over frozen numbers.
+                log.error("Acquisition thread stopped on its own")
+                self.publish({"type": "error", "message": "acquisition thread stopped unexpectedly"})
+                await self._stop_quietly()
+                continue
             if worker is not None:
                 actual, samples = worker.actual_hz, worker.samples
                 bad = getattr(worker, "bad_frames", 0)
-            else:  # demo
+            elif self._demo_task is not None:   # demo: keyed on the task, not on a missing worker
                 elapsed = time.monotonic() - self._demo_started
                 samples = self._demo_samples
                 actual, bad = (samples / elapsed if elapsed > 0 else 0.0), 0
+            else:                               # a stop is in flight; keep the last figures
+                continue
             self.publish({"type": "stats", "target": self._target_hz, "actual": actual,
                           "samples": samples, "bad": bad})

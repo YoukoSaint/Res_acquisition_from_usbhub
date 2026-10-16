@@ -1,7 +1,8 @@
 import unittest
 
 from units import (
-    NAN_TEXT, OVERLOAD_TEXT, format_resistance, parse_channel_ranges, to_ohms,
+    GREEK_OMEGA, NAN_TEXT, OHM_SIGN, OVERLOAD_TEXT, format_resistance,
+    parse_channel_ranges, to_ohms,
 )
 
 # Exactly what a real ER81C answers to `R`: GB18030 encodes the ohm sign as
@@ -19,6 +20,17 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(to_ohms(2, "MΩ"), 2_000_000)
         self.assertEqual(to_ohms(500, "mΩ"), 0.5)
         self.assertEqual(to_ohms(12, "Ω"), 12)
+
+    def test_ohm_sign_is_folded_onto_the_greek_omega(self):
+        # U+2126 and U+03A9 are visually identical, so an editor can silently fold
+        # one constant into the other; that turns the fold into a no-op and a
+        # "1.5 kΩ" answer into a reading that is off by 1000x. Compare codepoints.
+        self.assertEqual(ord(OHM_SIGN), 0x2126)
+        self.assertEqual(ord(GREEK_OMEGA), 0x03A9)
+        self.assertEqual(to_ohms(1.5, "k" + chr(0x2126)), 1500)
+        self.assertEqual(to_ohms(2, "M" + chr(0x2126)), 2_000_000)
+        ranges = "CH0 -> Range: 0M{0} - 2M{0}".format(chr(0x2126))
+        self.assertEqual(parse_channel_ranges(ranges), {0: 2_000_000.0})
 
     def test_format_uses_si_prefixes(self):
         self.assertEqual(format_resistance(float("nan")), NAN_TEXT)

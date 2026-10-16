@@ -4,8 +4,11 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-OHM_SIGN = "Ω"      # Ω as sent by some firmware (OHM SIGN)
-GREEK_OMEGA = "Ω"   # Ω as typed on a keyboard (GREEK CAPITAL OMEGA)
+# Written as an escape on purpose: U+2126 and U+03A9 look identical in an editor,
+# so a literal here silently folds the two and the fold below becomes a no-op
+# (a "kΩ" reading would then be off by 1000x, and `R` ranges would be dropped).
+OHM_SIGN = "\u2126"      # OHM SIGN, as sent by some firmware
+GREEK_OMEGA = "\u03a9"   # GREEK CAPITAL OMEGA, as typed on a keyboard
 NAN_TEXT = f"— {GREEK_OMEGA}"
 # Multimeter convention for "above full scale": an open input saturates the
 # range, so the reading is not a resistance at all.

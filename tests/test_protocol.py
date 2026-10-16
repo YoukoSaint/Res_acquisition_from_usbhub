@@ -59,6 +59,21 @@ class ProtocolTests(unittest.TestCase):
         )
         self.assertEqual(device.query_channel_ranges(), {0: 2_000_000.0})
 
+    def test_range_query_waits_for_the_whole_multi_line_answer(self):
+        # `R` answers one line per channel, so it needs the same wide quiet window
+        # as `I`: a short one can cut the list off and drop the later channels'
+        # limits, which would silently disable the OL display for them.
+        device = SerialResHub("COM_TEST")
+        calls = []
+
+        def record(text, quiet_s=0.012):
+            calls.append((text, quiet_s))
+            return b"OK"
+
+        device.exchange = record
+        device.query_channel_ranges()
+        self.assertEqual(calls, [("R", 0.05)])
+
     def test_query_channel_ranges_survives_a_silent_device(self):
         device = SerialResHub("COM_TEST")
         device.channel_ranges = {3: 1.0}

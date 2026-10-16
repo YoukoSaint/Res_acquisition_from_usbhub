@@ -2,13 +2,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 import settings_manager
-from web_server import create_app
+from web_server import ANY_HOST, create_app
 
 
 @pytest.fixture
 def client(isolated_settings):
     app = create_app(demo=True, settings_path=isolated_settings)
-    with TestClient(app) as test_client:
+    with TestClient(app, base_url="http://localhost") as test_client:
         yield test_client
 
 
@@ -74,22 +74,63 @@ def test_cross_origin_writes_are_rejected(client):
 
 
 def test_same_origin_write_is_allowed(client):
-    response = client.post("/api/settings", json={"model": "ER41T"}, headers={"Origin": "http://testserver"})
+    response = client.post("/api/settings", json={"model": "ER41T"}, headers={"Origin": "http://localhost"})
     assert response.status_code == 200
+
+
+def test_requests_without_origin_still_work(client):
+    # curl and the test harness send no Origin; the Host guard alone covers them.
+    body = {"model": "ER21C", "sample_rate_hz": 10, "channels": [0]}
+    assert client.post("/api/start", json=body).status_code == 200
+    assert client.post("/api/stop").status_code == 200
+
+
+@pytest.mark.parametrize("host", ["evil.example:8000", "127.0.0.1.evil.example", "localhost.evil.example", ""])
+def test_writes_from_a_foreign_host_are_rejected(client, host):
+    # DNS rebinding: the hostile page is same-origin with itself (Host == Origin),
+    # so only the Host check can stop it.
+    headers = {"Host": host, "Origin": f"http://{host}"}
+    assert client.post("/api/settings", json={"model": "ER41T"}, headers=headers).status_code == 403
+    assert client.post("/api/start", json={"model": "ER21C", "sample_rate_hz": 10, "channels": [0]},
+                       headers=headers).status_code == 403
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:8000", "localhost", "[::1]:8000", "LOCALHOST:8000"])
+def test_loopback_hosts_are_accepted(client, host):
+    headers = {"Host": host, "Origin": f"http://{host}"}
+    assert client.post("/api/settings", json={"model": "ER41T"}, headers=headers).status_code == 200
+
+
+def test_allow_remote_waives_the_host_guard(isolated_settings):
+    app = create_app(demo=True, settings_path=isolated_settings, allowed_hosts={ANY_HOST})
+    with TestClient(app, base_url="http://lab-pc.lan:8000") as remote_client:
+        response = remote_client.post("/api/settings", json={"model": "ER41T"},
+                                      headers={"Origin": "http://lab-pc.lan:8000"})
+        assert response.status_code == 200
 
 
 def test_websocket_rejects_foreign_origin(client):
     with pytest.raises(Exception):
-        with client.websocket_connect("/ws", headers={"Origin": "http://evil.example"}):
+        with client.websocket_connect("/ws", headers={"host": "localhost", "origin": "http://evil.example"}):
+            pass
+
+
+def test_websocket_rejects_a_rebound_hostname(client):
+    with pytest.raises(Exception):
+        with client.websocket_connect(
+            "/ws", headers={"host": "evil.example:8000", "origin": "http://evil.example:8000"}
+        ):
             pass
 
 
 def test_start_validation_and_stream(client):
     bad = client.post("/api/start", json={"model": "ER21C", "sample_rate_hz": 250, "channels": [0]})
     assert bad.status_code == 422
-    with client.websocket_connect("/ws") as socket:
+    # uvicorn always sends a Host header on the upgrade; TestClient does not.
+    with client.websocket_connect("/ws", headers={"host": "localhost"}) as socket:
         assert socket.receive_json()["type"] == "status"
-        assert client.post("/api/start", json={"model": "ER41T", "sample_rate_hz": 50, "channels": [0, 3]}).status_code == 200
+        started = client.post("/api/start", json={"model": "ER41T", "sample_rate_hz": 50, "channels": [0, 3]})
+        assert started.status_code == 200
         seen_batch = False
         for _ in range(20):
             message = socket.receive_json()
@@ -110,7 +151,7 @@ def test_start_twice_returns_conflict(client):
 
 def test_connect_unknown_port_is_refused(isolated_settings):
     app = create_app(demo=False, settings_path=isolated_settings)
-    with TestClient(app) as real_client:
+    with TestClient(app, base_url="http://localhost") as real_client:
         response = real_client.post("/api/connect", json={"port": "socket://127.0.0.1:1"})
         assert response.status_code == 422
         started = real_client.post("/api/start", json={"model": "ER21C", "sample_rate_hz": 10, "channels": [0]})
