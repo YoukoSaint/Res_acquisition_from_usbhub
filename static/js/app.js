@@ -395,8 +395,12 @@
     }
     $("badge").textContent = info.demo ? "●  DEMO STREAM" : state.connected ? "●  CONNECTED" : "●  DISCONNECTED";
     $("connect").textContent = state.connected ? "Disconnect" : "Connect";
-    $("connect").disabled = state.demo || state.running;
-    $("start").disabled = state.running;
+    // Lock only when a request is on the wire (`requestInFlight` guards the
+    // double-click). Locking on `state.demo` would hide the connect/disconnect
+    // loop in demo mode; locking on `state.running` would hide the disconnect
+    // after stopping. The server rejects connect-while-running with 409 anyway.
+    $("connect").disabled = false;
+    $("start").disabled = state.running || !state.connected;
     $("stop").disabled = !state.running;
     document.querySelectorAll("#board-list input, #channel-list input, #port, #baud, #rate, #refresh, #save")
       .forEach((node) => { node.disabled = state.running; });
